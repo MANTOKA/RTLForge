@@ -23,6 +23,10 @@ class Settings:
     synthesis: dict | None = None
     vivado_mcp_server: str = ""
     vivado_path: str = ""
+    ross_enabled: bool = False
+    ross_catalog: str = "work/ross_catalog.sqlite"
+    amd_doc_search_enabled: bool = True
+    amd_doc_search_url: str = "https://ross.amd.com/mcp/doc-search"
 
 
 def file_path(value: str) -> Path:
@@ -111,6 +115,18 @@ def edit_settings(settings: Settings) -> None:
             value = input(f"{label} [{getattr(settings, name)}]：").strip()
             if value:
                 setattr(settings, name, str(file_path(value)))
+    raw = input(f"Ross Skills/示例/文档检索 [{'Y' if settings.ross_enabled else 'N'}] (Y/N)：")
+    if raw.strip().lower() in {"y", "n"}:
+        settings.ross_enabled = raw.strip().lower() == "y"
+    if settings.ross_enabled:
+        path = input(f"Ross目录索引 [{settings.ross_catalog}]：").strip()
+        if path:
+            settings.ross_catalog = str(file_path(path))
+        raw = input(
+            f"AMD在线文档检索 [{'Y' if settings.amd_doc_search_enabled else 'N'}] (Y/N)："
+        ).strip().lower()
+        if raw in {"y", "n"}:
+            settings.amd_doc_search_enabled = raw == "y"
     save_json(SETTINGS_PATH, asdict(settings))
 
 
@@ -190,6 +206,21 @@ def run_requirement(
     run_root = ROOT / "runs" / "console" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_root.mkdir(parents=True)
     provider = InteractiveProvider(OpenAIResponsesProvider(provider_settings), run_root)
+    knowledge = None
+    if settings.ross_enabled:
+        from rtlforge.knowledge import AMDDocSearch, KnowledgeService, RossCatalog
+
+        catalog_path = file_path(settings.ross_catalog)
+        if not catalog_path.is_file():
+            raise ValueError("先运行 python -m rtlforge.knowledge install 建立Ross目录索引")
+        knowledge = KnowledgeService(
+            RossCatalog(catalog_path), evidence_root=run_root,
+            doc_search=(AMDDocSearch(
+                url=settings.amd_doc_search_url,
+                token=environment.get("RTLFORGE_AMD_DOC_TOKEN", ""),
+            ) if settings.amd_doc_search_enabled else None),
+        )
+        print("Ross知识能力：" + json.dumps(knowledge.status(), ensure_ascii=False))
     if tb:
         source = tb
         tb = run_root / "provided_tb.sv"
@@ -206,9 +237,13 @@ def run_requirement(
     memory = (SQLiteMemoryStore(DEFAULT_MEMORY_DATABASE, toolchain_version=settings.docker_image)
               if settings.memory_mode != "off" else None)
     orchestrator = LangGraphOrchestrator(
-        planner=RealPlanner(provider),
-        generator=RealGenerator(provider, artifacts=ArtifactRepository(run_root)),
-        debugger=RealDebugger(provider, artifacts=ArtifactRepository(run_root)),
+        planner=RealPlanner(provider, knowledge=knowledge),
+        generator=RealGenerator(
+            provider, artifacts=ArtifactRepository(run_root), knowledge=knowledge,
+        ),
+        debugger=RealDebugger(
+            provider, artifacts=ArtifactRepository(run_root), knowledge=knowledge,
+        ),
         testbench_agent=RealTestbenchGenerator(provider),
         evaluator=StaticCandidateEvaluator(runner, run_root),
         verifier=(GoldenTestbenchVerificationService(

@@ -33,6 +33,11 @@ exe、`launch-console.ps1`、项目源码和 `.venv` 必须保留在一起；本
 静态检查和仿真证据。TB Agent 路径另有 `generated_tb.sv`；用户 TB 在运行根目录保存快照。
 模型调用记录为现有脱敏遥测，不包含完整提示词或思维链。
 
+2026-10-29本地工作版本新增可选Ross知识能力：先运行
+`python -m rtlforge.knowledge install`，再在菜单2启用Ross和AMD在线文档检索。
+Planner/Generator/Debugger可按需查询文档、加载Skills及示例；任务目录新增knowledge调用证据。
+首次安装、全部领域目录与执行限制见[Ross指南](ROSS_KNOWLEDGE_ZH.md)。
+
 Planner 合同允许已声明握手的 request、acknowledge 和 data_signals 使用握手时序参考，
 例如 start/done 不必伪装成数据信号。无关联的信号仍不能使用该参考。
 若返回的结构化合同校验失败，程序保存拒绝原因和原始结构化 Plan，并允许 Planner

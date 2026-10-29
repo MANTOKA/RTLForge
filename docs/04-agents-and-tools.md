@@ -19,7 +19,11 @@ ToolResult统一记录action/status/category/metrics/errors；模型不能执行
 
 Vivado使用官方MCP Server。约束/脚本由执行器生成，模型只读结构化反馈或提出受控综合动作。
 它是可选工具协议接入，不等于所有Agent动作都必须改用MCP。
-当前没有自动加载AMD知识库、Ross Skills/Design Examples，也没有专门的波形摘要动作。
+2026-10-29本地工作版本在Planner/Generator/Debugger中增加可选Ross调查：
+模型选择AMD文档查询、Skills/示例目录搜索与按需读取，或结束调查。
+加载专家方法不授予其声明工具；原工具权限、独立TB隔离和验证门禁保持有效。
+全部领域可被发现，但未新增HLS/嵌入式/板级执行器；也没有专门的波形摘要动作。
+配置、调用预算、版本与证据见[Ross接入](ROSS_KNOWLEDGE_ZH.md)。
 
 Debugger可定向检索REPAIR_STRATEGY、ERROR_PATTERN、PROJECT，读取源码绑定的综合报告，
 或在功能检查有效且动作获准时请求run_synthesis。所有修复都创建新候选并重新验证。

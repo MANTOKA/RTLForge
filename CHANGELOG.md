@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Ross knowledge integration
+
+- Add optional AMD Doc Search over Streamable HTTP MCP, with query and response evidence.
+- Index pinned Ross Skills and Design Examples across all domains; load references on demand.
+- Let Planner, Generator and Debugger select bounded research actions using current providers.
+- Keep external examples unverified; cite eligible references only in verified candidate memories.
+- Add console switches and setup/diagnostic commands. No new HLS or board execution backend.
+- This section describes the local working branch, not the v0.3.0 release.
+
 ## 0.3.0 — 2026-10-28
 
 Step-by-step dates, before/after behavior and evidence windows are preserved in

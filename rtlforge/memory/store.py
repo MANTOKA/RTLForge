@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,7 @@ class SQLiteMemoryStore:
         source_problem_id: str | None,
         design_pattern: str,
         evidence_path: str | None,
+        reference_sources: list[dict] | None = None,
     ) -> MemoryItem | None:
         """Promote only a non-empty pattern attached to functionally verified RTL."""
         pattern = design_pattern.strip()
@@ -107,6 +109,16 @@ class SQLiteMemoryStore:
             evidence_paths=[evidence_path],
             confidence=0.7,
         )
+        sources = [dict(source) for source in (reference_sources or [])
+                   if source.get("classification") == "external_reference_unverified"]
+        if sources:
+            item = replace(
+                item, provenance={"external_references": sources,
+                                  "verification_scope": "application_in_this_candidate_only"},
+                evidence_hashes=list(dict.fromkeys([
+                    *item.evidence_hashes, *(source["sha256"] for source in sources),
+                ])),
+            )
         self._upsert_memory(item)
         return item
 

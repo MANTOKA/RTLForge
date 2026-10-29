@@ -305,6 +305,8 @@ class WorkflowOperations:
                     source_problem_id=context.metadata.get("benchmark_problem_id"),
                     design_pattern=candidate.design_pattern,
                     evidence_path=outcome.evidence_path,
+                    **({"reference_sources": candidate.metadata["external_example_references"]}
+                       if candidate.metadata.get("external_example_references") else {}),
                 )
                 if design_item is not None:
                     context.metadata.setdefault("memory_consolidations", []).append(
