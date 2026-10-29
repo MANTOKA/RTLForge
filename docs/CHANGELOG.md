@@ -2,6 +2,10 @@
 
 ## Unreleased — Ross knowledge integration
 
+- Read runtime/Memory/EDA/Vivado/Ross settings from the selected env profile before confirmation.
+- Add independent role model settings with global inheritance; isolate temporary output limits.
+- Expand the annotated env template and save sanitized effective role settings in run evidence.
+
 - Place release/community/reference notices under docs; keep README and LICENSE at root.
 - Add optional AMD Doc Search over Streamable HTTP MCP, with query and response evidence.
 - Index pinned Ross Skills and Design Examples across all domains; load references on demand.

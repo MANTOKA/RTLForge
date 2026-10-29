@@ -98,6 +98,7 @@ class ProviderSettings:
     top_p: float = 1.0
     seed: int = 20261008
     reasoning_effort: str | None = None
+    responses_stream: bool | None = None
 
     @property
     def uses_dashscope_chat(self) -> bool:
@@ -158,6 +159,9 @@ class ProviderSettings:
     def from_env(cls, environment: dict[str, str] | None = None) -> ProviderSettings:
         values = os.environ if environment is None else environment
         base_url = values.get("OPENAI_BASE_URL", "").strip() or None
+        stream = values.get("RTLFORGE_RESPONSES_STREAM", "false").strip().lower()
+        if stream not in {"true", "false", "1", "0"}:
+            raise ProviderConfigurationError("RTLFORGE_RESPONSES_STREAM must be true/false or 1/0")
         return cls(
             api_key=values.get("OPENAI_API_KEY", ""),
             model=values.get("RTLFORGE_MODEL", ""),
@@ -174,6 +178,7 @@ class ProviderSettings:
             top_p=_float_setting(values, "RTLFORGE_TOP_P", 1.0),
             seed=_non_negative_int(values, "RTLFORGE_SEED", 20261008),
             reasoning_effort=values.get("RTLFORGE_REASONING_EFFORT") or None,
+            responses_stream=stream in {"true", "1"},
         )
 
 
@@ -281,7 +286,10 @@ class OpenAIResponsesProvider:
                 )
                 if self.settings.reasoning_effort is not None:
                     request["reasoning"] = {"effort": self.settings.reasoning_effort}
-                if os.environ.get("RTLFORGE_RESPONSES_STREAM") == "1":
+                stream = self.settings.responses_stream
+                if stream is None:
+                    stream = os.environ.get("RTLFORGE_RESPONSES_STREAM") == "1"
+                if stream:
                     chunks = []
                     completed = None
                     for event in self._client.responses.create(**request, stream=True):

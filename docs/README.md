@@ -5,6 +5,7 @@
 发布检查见[审计记录](RELEASE_AUDIT_ZH.md)。
 仓库配套说明：[变更记录](CHANGELOG.md)、[贡献与测试](CONTRIBUTING.md)、
 [安全说明](SECURITY.md)、[第三方声明](THIRD_PARTY_NOTICES.md)。根目录保留README及LICENSE。
+[完整env与四角色模型配置](CONFIGURATION_ZH.md)说明实际生效文件、优先级和参数范围。
 
 1. [项目概览](01-overview.md)
 2. [安装与使用](02-getting-started.md)：单需求与通用模块集成示例

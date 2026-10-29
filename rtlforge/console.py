@@ -27,6 +27,15 @@ class Settings:
     ross_catalog: str = "work/ross_catalog.sqlite"
     amd_doc_search_enabled: bool = True
     amd_doc_search_url: str = "https://ross.amd.com/mcp/doc-search"
+    memory_path: str = "memory_data"
+    docker_bin: str = ""
+    eda_timeout_seconds: int = 120
+    vivado_timeout_seconds: int = 1800
+    ross_calls_per_role: int = 6
+    ross_calls_per_task: int = 18
+    amd_doc_timeout_seconds: int = 45
+    amd_doc_top_k: int = 5
+    amd_doc_alpha: float = 0.8
 
 
 def file_path(value: str) -> Path:
@@ -71,6 +80,7 @@ def save_json(path: Path, value: object) -> None:
 
 
 def edit_settings(settings: Settings) -> None:
+    print("选中env文件的非空配置优先；菜单保存值作为后备。完整参数请直接编辑env文件。")
     profiles = sorted(path.name for path in ROOT.glob(".env*")
                       if path.is_file() and path.name != ".env.example")
     print("本机配置文件：" + ("、".join(profiles) or "尚无配置文件"))
@@ -154,13 +164,35 @@ def synthesis_form(previous: dict, *, optional=False) -> dict:
     return checked.to_dict()
 
 
-def confirm(settings: Settings, tb: Path | None, *, uses_model=True) -> bool:
+def resolve_configuration(settings: Settings):
+    from rtlforge.configuration import effective_settings, read_environment
+
+    environment = read_environment(file_path(settings.env_file))
+    return effective_settings(settings, environment), environment
+
+
+def confirm(settings: Settings, tb: Path | None, *, uses_model=True, continuation=False) -> bool:
+    from rtlforge.configuration import public_model_settings, role_settings
+
     while True:
+        if file_path(settings.env_file).is_file():
+            resolved, environment = resolve_configuration(settings)
+            if continuation:
+                resolved = replace(resolved, candidates=1)
+            for key, value in asdict(resolved).items():
+                setattr(settings, key, value)
+        else:
+            environment = {}
         print("\n运行配置：")
+        print("优先级：选中env文件的非空值 > 进程环境 > 窗口保存值 > 默认值。")
         for key, value in asdict(settings).items():
             if key == "max_output_tokens" and value is None:
                 value = "使用 env 配置；未配置时默认 32768"
             print(f"  {key}: {value}")
+        if uses_model and environment:
+            models = role_settings(environment, output_limit=settings.max_output_tokens)
+            for role, model in models.items():
+                print(f"  {role}: " + json.dumps(public_model_settings(model), ensure_ascii=False))
         print(f"  TB: {tb or 'TB Agent 生成（未经独立验证）'}")
         label = "消耗模型额度" if uses_model else "不调用 LLM，重新检查并综合现有 RTL"
         choice = input(f"[Enter/Y] 确认运行（{label}）  [E] 修改设置  [N] 返回：").lower()
@@ -177,16 +209,15 @@ def run_requirement(
     continuation: tuple[Path, str] | None = None,
     modules: list[dict] | None = None,
 ) -> None:
-    from dotenv import dotenv_values
-
     from rtlforge.agents import ArtifactRepository, RealDebugger, RealGenerator, RealPlanner
     from rtlforge.agents.testbench import RealTestbenchGenerator
+    from rtlforge.configuration import public_model_settings, role_settings
     from rtlforge.domain import Budget, TaskStage
     from rtlforge.domain.synthesis import SynthesisConstraints
-    from rtlforge.memory import DEFAULT_MEMORY_DATABASE, SQLiteMemoryStore
+    from rtlforge.memory import SQLiteMemoryStore
     from rtlforge.orchestration.graph import LangGraphOrchestrator
     from rtlforge.orchestration.storage import SQLiteTaskStore
-    from rtlforge.providers import OpenAIResponsesProvider, ProviderSettings
+    from rtlforge.providers import OpenAIResponsesProvider
     from rtlforge.providers.interactive import InteractiveProvider
     from rtlforge.services import (
         DockerEDARunner,
@@ -194,18 +225,15 @@ def run_requirement(
         StaticCandidateEvaluator,
     )
 
-    env_path = file_path(settings.env_file)
-    if not env_path.is_file():
-        raise ValueError(f"找不到模型配置文件：{env_path}")
-    environment = dict(os.environ)
-    # Explicit profile selection must not retain a previous profile's key/model.
-    environment.update({k: v for k, v in dotenv_values(env_path).items() if v is not None})
-    provider_settings = ProviderSettings.from_env(environment)
-    if settings.max_output_tokens is not None:
-        provider_settings = replace(provider_settings, max_output_tokens=settings.max_output_tokens)
+    settings, environment = resolve_configuration(settings)
+    if continuation is not None:
+        settings = replace(settings, candidates=1)  # One imported seed, no new independent draft.
+    models = role_settings(environment, output_limit=settings.max_output_tokens)
+    provider_settings = models["generator"]
     run_root = ROOT / "runs" / "console" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_root.mkdir(parents=True)
-    provider = InteractiveProvider(OpenAIResponsesProvider(provider_settings), run_root)
+    providers = {role: InteractiveProvider(OpenAIResponsesProvider(model), run_root, role=role)
+                 for role, model in models.items()}
     knowledge = None
     if settings.ross_enabled:
         from rtlforge.knowledge import AMDDocSearch, KnowledgeService, RossCatalog
@@ -215,9 +243,13 @@ def run_requirement(
             raise ValueError("先运行 python -m rtlforge.knowledge install 建立Ross目录索引")
         knowledge = KnowledgeService(
             RossCatalog(catalog_path), evidence_root=run_root,
+            max_calls_per_role=settings.ross_calls_per_role,
+            max_calls_per_task=settings.ross_calls_per_task,
             doc_search=(AMDDocSearch(
                 url=settings.amd_doc_search_url,
                 token=environment.get("RTLFORGE_AMD_DOC_TOKEN", ""),
+                timeout_seconds=settings.amd_doc_timeout_seconds,
+                top_k=settings.amd_doc_top_k, alpha=settings.amd_doc_alpha,
             ) if settings.amd_doc_search_enabled else None),
         )
         print("Ross知识能力：" + json.dumps(knowledge.status(), ensure_ascii=False))
@@ -229,22 +261,25 @@ def run_requirement(
         **asdict(settings), "provided_tb_source": str(source) if tb else None,
         "model": provider_settings.model,
         "effective_max_output_tokens": provider_settings.max_output_tokens,
+        "roles": {role: public_model_settings(model) for role, model in models.items()},
     })
     runner = DockerEDARunner(
         run_root, image=settings.docker_image,
+        docker_bin=settings.docker_bin or None, timeout_seconds=settings.eda_timeout_seconds,
         readonly_roots=((run_root,) if tb else ()),
     )
-    memory = (SQLiteMemoryStore(DEFAULT_MEMORY_DATABASE, toolchain_version=settings.docker_image)
-              if settings.memory_mode != "off" else None)
+    memory = (SQLiteMemoryStore(
+        file_path(settings.memory_path), toolchain_version=settings.docker_image,
+    ) if settings.memory_mode != "off" else None)
     orchestrator = LangGraphOrchestrator(
-        planner=RealPlanner(provider, knowledge=knowledge),
+        planner=RealPlanner(providers["planner"], knowledge=knowledge),
         generator=RealGenerator(
-            provider, artifacts=ArtifactRepository(run_root), knowledge=knowledge,
+            providers["generator"], artifacts=ArtifactRepository(run_root), knowledge=knowledge,
         ),
         debugger=RealDebugger(
-            provider, artifacts=ArtifactRepository(run_root), knowledge=knowledge,
+            providers["debugger"], artifacts=ArtifactRepository(run_root), knowledge=knowledge,
         ),
-        testbench_agent=RealTestbenchGenerator(provider),
+        testbench_agent=RealTestbenchGenerator(providers["testbench"]),
         evaluator=StaticCandidateEvaluator(runner, run_root),
         verifier=(GoldenTestbenchVerificationService(
             runner, run_root, lambda _: tb, testbench_source="user_provided",
@@ -380,7 +415,8 @@ def make_synthesis_runner(settings: Settings, run_root: Path):
     if not settings.vivado_mcp_server or not settings.vivado_path:
         raise ValueError("启用综合需要在设置中提供 Ross MCP Server 和 Vivado 路径")
     return VivadoMCPRunner(file_path(settings.vivado_mcp_server),
-                           file_path(settings.vivado_path), run_root)
+                           file_path(settings.vivado_path), run_root,
+                           timeout=settings.vivado_timeout_seconds)
 
 
 def continue_prompt(settings: Settings, *, synthesis_only=False) -> None:
@@ -427,17 +463,22 @@ def continue_prompt(settings: Settings, *, synthesis_only=False) -> None:
             if not getattr(settings, name):
                 setattr(settings, name, str(file_path(input(f"{label} 路径："))))
         if confirm(settings, tb, uses_model=False):
+            if settings.synthesis is None:
+                raise ValueError("综合已被env关闭；请将RTLFORGE_SYNTHESIS_ENABLED设为true")
             output = ROOT / "runs" / "synthesis" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             summary = synthesize_existing(
                 source_path, candidate_id, SynthesisConstraints.from_dict(settings.synthesis),
                 file_path(settings.vivado_mcp_server), file_path(settings.vivado_path),
                 output=output, testbench=tb, image=settings.docker_image,
+                docker_bin=settings.docker_bin or None,
+                eda_timeout=settings.eda_timeout_seconds,
+                vivado_timeout=settings.vivado_timeout_seconds,
             )
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             print(f"本次综合证据：{output}")
         return
     branch_settings = replace(settings, candidates=1)
-    if confirm(branch_settings, tb):
+    if confirm(branch_settings, tb, continuation=True):
         run_requirement(source.raw_spec, branch_settings, tb, (source_path, candidate_id))
 
 

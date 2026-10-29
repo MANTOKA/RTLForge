@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 from pathlib import Path
-
-from dotenv import dotenv_values
 
 from rtlforge.knowledge import AMDDocSearch, RossCatalog, build_catalog
 from rtlforge.knowledge.catalog import ROSS_REPOSITORY, ROSS_REVISION
@@ -69,9 +66,14 @@ def main():
     elif args.command == "read":
         result = RossCatalog(args.database).read(args.entry_id, args.resource, args.start_line)
     else:
-        environment = {**os.environ, **{k: v for k, v in dotenv_values(args.env_file).items()
-                                       if v is not None}}
-        client = AMDDocSearch(token=environment.get("RTLFORGE_AMD_DOC_TOKEN", ""))
+        from rtlforge.console import Settings, resolve_configuration
+
+        settings, environment = resolve_configuration(Settings(env_file=str(args.env_file)))
+        client = AMDDocSearch(
+            url=settings.amd_doc_search_url, token=environment.get("RTLFORGE_AMD_DOC_TOKEN", ""),
+            timeout_seconds=settings.amd_doc_timeout_seconds,
+            top_k=settings.amd_doc_top_k, alpha=settings.amd_doc_alpha,
+        )
         try:
             result = client.search(args.query)
         except Exception as error:

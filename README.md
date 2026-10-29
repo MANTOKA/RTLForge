@@ -40,6 +40,8 @@ Copy-Item .env.example .env
 
 编辑本地 `.env`，填写自己的 `OPENAI_API_KEY`、`RTLFORGE_MODEL`；兼容服务还需正确的
 `OPENAI_BASE_URL` 和 `RTLFORGE_API_STYLE=responses` 或 `chat_completions`。
+本地工作版本支持[完整env配置与四角色模型](docs/CONFIGURATION_ZH.md)：选中env优先，
+窗口显示最终配置；角色参数留空继承全局，也可分别配置模型、温度、输出上限等。
 调用真实模型会使用你的服务额度；本项目不提供模型密钥或 EDA 许可证。
 
 ```powershell

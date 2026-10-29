@@ -28,6 +28,8 @@ class AMDDocSearch:
     url: str = AMD_DOC_SEARCH_URL
     token: str = field(default="", repr=False)
     timeout_seconds: int = 45
+    top_k: int = 5
+    alpha: float = 0.8
 
     def __post_init__(self):
         parsed = urlsplit(self.url)
@@ -40,9 +42,13 @@ class AMDDocSearch:
             raise ValueError("Use the official AMD endpoint or an explicit loopback knowledge base")
         if not 1 <= self.timeout_seconds <= 120:
             raise ValueError("Invalid documentation search timeout")
+        if type(self.top_k) is not int or not 1 <= self.top_k <= 10 or not 0 <= self.alpha <= 1:
+            raise ValueError("Invalid documentation retrieval defaults")
 
-    def search(self, query: str, top_k: int = 5, alpha: float = 0.8) -> dict:
+    def search(self, query: str, top_k: int | None = None, alpha: float | None = None) -> dict:
         query = validate_query(query)
+        top_k = self.top_k if top_k is None else top_k
+        alpha = self.alpha if alpha is None else alpha
         if type(top_k) is not int or not 1 <= top_k <= 10 or not 0 <= alpha <= 1:
             raise ValueError("Invalid documentation search parameters")
         return asyncio.run(self._search(query, top_k, alpha))

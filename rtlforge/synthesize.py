@@ -20,7 +20,8 @@ from rtlforge.services.vivado_mcp import VivadoMCPRunner
 
 
 def synthesize_existing(source, candidate_id, constraints, server, vivado, *, output,
-                        testbench=None, image="rtlforge-sandbox:latest"):
+                        testbench=None, image="rtlforge-sandbox:latest", docker_bin=None,
+                        eda_timeout=120, vivado_timeout=1800):
     source_path, previous = read_source(Path(source))
     old = previous.candidate(candidate_id or previous.selected_candidate_id)
     rtl = Path(old.artifact_path).read_bytes()
@@ -53,7 +54,8 @@ def synthesize_existing(source, candidate_id, constraints, server, vivado, *, ou
     context.selected_candidate_id = old.candidate_id
     snapshot_tb = output / "provided_tb.sv"
     snapshot_tb.write_bytes(tb.read_bytes())
-    runner = DockerEDARunner(output, image=image, readonly_roots=(output,))
+    runner = DockerEDARunner(output, image=image, readonly_roots=(output,),
+                             docker_bin=docker_bin, timeout_seconds=eda_timeout)
     static = StaticCandidateEvaluator(runner, output).evaluate(context)
     static_passed = static.accepted and static.scores.get(old.candidate_id, 0) >= 75
     summary = {"source": str(source_path), "rtl_sha256": old.code_hash,
@@ -74,7 +76,7 @@ def synthesize_existing(source, candidate_id, constraints, server, vivado, *, ou
             context.synthesis_constraints.clock_port = (
                 context.synthesis_constraints.clock_port or context.spec_ir.clock
             )
-            result = VivadoMCPRunner(server, vivado, output).synthesize(
+            result = VivadoMCPRunner(server, vivado, output, timeout=vivado_timeout).synthesize(
                 context, context.candidate(),
             )
             context.candidate().metadata["synthesis_result"] = result.to_dict()

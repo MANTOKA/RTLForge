@@ -27,6 +27,8 @@ exe、`launch-console.ps1`、项目源码和 `.venv` 必须保留在一起；本
 优先继续 Debugger。修复无进展时回滚后使用剩余修复预算；修复预算耗尽则以
 `BUDGET_EXHAUSTED` 结束，不再生成独立候选。基础设施错误仍单独终止，不计作 RTL 修复失败。
 第一次运行前可在设置中指定实际存在的私有 env 文件，例如 `.env.ds`。
+2026-10-29工作版本增加[完整env配置](CONFIGURATION_ZH.md)：选中env的非空值优先于窗口保存值，
+确认界面展示最终任务/执行器配置及四角色模型参数。角色项留空继承全局，env修改对下一次运行生效。
 
 证据位于 `runs/console/<时间>/<task_id>/`：`input.txt`、`spec_ir.json`、
 `task_tree.json`、`context.json`、`events.json`、`model_calls.jsonl`、候选 RTL、

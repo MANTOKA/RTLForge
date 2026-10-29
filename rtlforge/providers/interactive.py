@@ -11,8 +11,9 @@ from rtlforge.providers.usage import RecordingProvider
 
 
 class InteractiveProvider(RecordingProvider):
-    def __init__(self, provider, evidence_root: Path):
-        super().__init__(provider, role="interactive")
+    def __init__(self, provider, evidence_root: Path, *, role: str | None = None):
+        super().__init__(provider, role=role or "interactive")
+        self.fixed_role = role
         self.evidence_root = evidence_root
         self.retry_number = 0
 
@@ -22,7 +23,7 @@ class InteractiveProvider(RecordingProvider):
 
     def generate_structured(self, **kwargs):
         schema_name = kwargs["schema_name"]
-        self.role = (
+        self.role = self.fixed_role or (
             "debugger" if "repair" in schema_name or "debug" in schema_name else
             "generator" if "candidates" in schema_name else
             "testbench" if "testbench" in schema_name else "planner"
@@ -33,6 +34,8 @@ class InteractiveProvider(RecordingProvider):
             except OutputLimitError as error:
                 self.retry_number += 1
                 root = self.evidence_root / "output_limit" / f"attempt_{self.retry_number:03d}"
+                if self.fixed_role:
+                    root = root.parent / self.fixed_role / root.name
                 root.mkdir(parents=True)
                 (root / "partial_response.txt").write_text(error.partial_text, encoding="utf-8")
                 record = {"schema_name": schema_name, "old_limit": error.limit,
