@@ -86,3 +86,13 @@ Web和批量入口没有同步所有控制台新能力；Human v2此前已有编
 示例总目录单列为catalog_index，故意有错的案例保留反例分类，不自动转为已验证模式。
 本阶段没有增加HLS/嵌入式/板级执行器，没有同步Web/批量，没有重新运行付费BM生成任务。
 最终回归结果另见[Ross验收记录](ROSS_VALIDATION_20261029.md)，适用范围是该工作版本和记录的依赖。
+
+## 2026-10-29后续：文档归位与RiBM直接生成输入
+
+按用户目录偏好，将原根目录CHANGELOG、CONTRIBUTING、SECURITY和THIRD_PARTY_NOTICES归入docs，
+修正README及文档中的相对链接；保留根目录README和LICENSE。未改变运行器行为。
+用户明确选择从需求直接生成完整RiBM，不先做子模块、不选择已有RTL候选。
+本地输入包放在 `runs/RiBM/rs-decoder/`，沿用BM的RS(272,257)、GF(2^10)、160帧及综合设置，
+新增完整RiBM算法/接口需求、独立TB、oracle、向量和文件hash；不随公开仓库分发。
+与BM相同的消息期望不用于证明内部采用RiBM；算法结构必须结合后续RTL检查。
+输入准备和测试器正反例检查不等于本次Agent已经生成译码器或通过综合；后续实际成绩另记。

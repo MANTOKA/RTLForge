@@ -90,11 +90,11 @@ MCP 协议测试使用测试 Server，不能当成真实 Vivado 综合。
 | 当前状态、原项目书完成程度 | [验收矩阵](docs/STATUS_ZH.md) |
 | 安装、运行、通用集成 | [使用指南](docs/02-getting-started.md) |
 | 架构、Agent、Memory、评测 | [文档目录](docs/README.md) |
-| 发布变化 | [CHANGELOG](CHANGELOG.md) |
+| 发布变化 | [CHANGELOG](docs/CHANGELOG.md) |
 | 每一步修改的时间、范围与当时结论 | [演进时间线](docs/CHANGE_HISTORY_ZH.md) |
-| 贡献与测试 | [CONTRIBUTING](CONTRIBUTING.md) |
-| 本地服务与执行边界 | [SECURITY](SECURITY.md) |
-| 许可证及第三方材料 | [MIT](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md) |
+| 贡献与测试 | [CONTRIBUTING](docs/CONTRIBUTING.md) |
+| 本地服务与执行边界 | [SECURITY](docs/SECURITY.md) |
+| 许可证及第三方材料 | [MIT](LICENSE)、[第三方声明](docs/THIRD_PARTY_NOTICES.md) |
 
 密钥、Memory 数据库、原始基准数据、`runs/`、AMD 可执行程序和许可证不提交。
 Icarus/Verilator/Yosys 在受限 Docker 中执行；Vivado MCP 在本机执行受控脚本。

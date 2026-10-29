@@ -3,6 +3,8 @@
 当前版本0.3.0；状态统一以[验收矩阵](STATUS_ZH.md)为准。
 每一步的时间区间、修改前后与当时证据见[演进记录](CHANGE_HISTORY_ZH.md)，
 发布检查见[审计记录](RELEASE_AUDIT_ZH.md)。
+仓库配套说明：[变更记录](CHANGELOG.md)、[贡献与测试](CONTRIBUTING.md)、
+[安全说明](SECURITY.md)、[第三方声明](THIRD_PARTY_NOTICES.md)。根目录保留README及LICENSE。
 
 1. [项目概览](01-overview.md)
 2. [安装与使用](02-getting-started.md)：单需求与通用模块集成示例

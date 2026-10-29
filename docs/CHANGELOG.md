@@ -2,6 +2,7 @@
 
 ## Unreleased — Ross knowledge integration
 
+- Place release/community/reference notices under docs; keep README and LICENSE at root.
 - Add optional AMD Doc Search over Streamable HTTP MCP, with query and response evidence.
 - Index pinned Ross Skills and Design Examples across all domains; load references on demand.
 - Let Planner, Generator and Debugger select bounded research actions using current providers.
@@ -12,7 +13,7 @@
 ## 0.3.0 — 2026-10-28
 
 Step-by-step dates, before/after behavior and evidence windows are preserved in
-[the development history](docs/CHANGE_HISTORY_ZH.md).
+[the development history](CHANGE_HISTORY_ZH.md).
 
 Research preview of the complete RTL generation-to-synthesis engineering loop.
 

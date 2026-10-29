@@ -16,7 +16,7 @@ EDA programs, model services and benchmark datasets retain their own terms.
 - VerilogEval and RTLLM datasets are downloaded separately and excluded from Git.
   Small `human_v2_prob*` regression fixtures are local reproductions/adaptations of
   task interfaces and observed failures; upstream notices are retained in
-  [LICENSES/verilog-eval.txt](LICENSES/verilog-eval.txt).
+  [LICENSES/verilog-eval.txt](../LICENSES/verilog-eval.txt).
 - VerilogCoder, MAGE, RTLFixer and agent-memory papers are design references, not
   bundled implementations. Parent-directory research checkouts and PDFs are excluded.
 
