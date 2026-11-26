@@ -39,6 +39,7 @@ from rtlforge.services import (
     GoldenTestbenchVerificationService,
     StaticCandidateEvaluator,
 )
+from rtlforge.static_quality import load_score_config
 
 
 def main() -> int:
@@ -266,6 +267,7 @@ def _run_case(
             candidate_count=args.candidates,
             max_repairs=args.max_repairs,
             task_metadata={
+                "autonomous_benchmark": True,
                 "benchmark_problem_id": case.problem_id,
                 "required_module_name": required_module_name,
                 "experiment_pair_id": getattr(args, "experiment_pair_id", None),
@@ -411,7 +413,8 @@ def _initial_report(
             "candidate_count": args.candidates,
             "candidate_policy": "sequential_repair_first_v1",
             "initial_candidates": 1,
-            "regeneration_threshold": 75,
+            "static_quality_policy": load_score_config(),
+            "regeneration_trigger": "static_admission_rejected",
             "max_repairs": args.max_repairs,
             "docker_image": args.docker_image,
             "dataset_root": str(args.dataset_root.resolve()),

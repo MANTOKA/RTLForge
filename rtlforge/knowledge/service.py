@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 
 from rtlforge.knowledge.catalog import RossCatalog
 from rtlforge.knowledge.doc_search import AMDDocSearch
@@ -27,7 +28,8 @@ RESEARCH_SCHEMA = {
 
 class KnowledgeService:
     def __init__(self, catalog: RossCatalog, *, doc_search: AMDDocSearch | None = None,
-                 evidence_root: Path, max_calls_per_role: int = 6, max_calls_per_task: int = 18):
+                 evidence_root: Path, max_calls_per_role: int = 6, max_calls_per_task: int = 18,
+                 emit=None):
         if not 1 <= max_calls_per_role <= 8 or not 1 <= max_calls_per_task <= 32:
             raise ValueError("Invalid knowledge investigation budget")
         self.catalog = catalog
@@ -35,6 +37,7 @@ class KnowledgeService:
         self.evidence_root = evidence_root
         self.max_calls_per_role = max_calls_per_role
         self.max_calls_per_task = max_calls_per_task
+        self.emit = emit or (lambda _: None)
 
     def call(self, request: dict, *, max_characters=16384) -> dict:
         action = request["action"]
@@ -65,6 +68,8 @@ class KnowledgeService:
         calls = context.metadata.setdefault("knowledge_calls", [])
         decisions = context.metadata.setdefault("knowledge_decisions", [])
         previous = context.metadata.get("knowledge_guidance", {}).get(role, [])
+        self.emit({"kind": "knowledge_begin", "role": role,
+                   "remaining": max(0, self.max_calls_per_task - len(decisions))})
         observations, characters = [], 24576
         for _ in range(self.max_calls_per_role):
             remaining = self.max_calls_per_task - len(decisions)
@@ -110,7 +115,9 @@ class KnowledgeService:
             action = request.get("action")
             if action not in RESEARCH_SCHEMA["properties"]["action"]["enum"]:
                 raise PermissionError("Unauthorized knowledge action")
+            started = perf_counter()
             try:
+                self.emit({"kind": "knowledge_start", "role": role, "action": action})
                 result = self.call(request, max_characters=min(16384, characters))
             except (ValueError, PermissionError, OSError) as error:
                 result = {"status": "REJECTED", "error_type": type(error).__name__}
@@ -124,6 +131,18 @@ class KnowledgeService:
                    "action": action, "request": audit_request, "result": result,
                    "revision": self.catalog.metadata["revision"],
                    "timestamp": datetime.now(timezone.utc).isoformat()}
+            row["duration_ms"] = round((perf_counter() - started) * 1000)
+            sources = result.get("source_urls", [])
+            if not sources and result.get("entry", {}).get("url"):
+                sources = [result["entry"]["url"]]
+            self.emit({"kind": "knowledge_result", "role": role, "action": action,
+                       "query": request.get("query", "") if result.get("status") == "OK" else "",
+                       "entries": [e["id"] for e in result.get("entries", [])[:3]],
+                       "hits": len(result["entries"]) if "entries" in result else None,
+                       "selected": result.get("entry", {}).get("id"),
+                       "sources": sources[:2],
+                       "resource": result.get("resource"), "status": result.get("status"),
+                       "duration_ms": row["duration_ms"]})
             calls.append(row)
             (directory / f"call_{len(calls):03d}.json").write_text(
                 json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8",
@@ -158,6 +177,8 @@ class KnowledgeService:
                 if reference not in references:
                     references.append(reference)
         context.metadata.setdefault("knowledge_guidance", {})[role] = observations or previous
+        self.emit({"kind": "knowledge_done", "role": role, "calls": len(observations),
+                   "remaining": max(0, self.max_calls_per_task - len(decisions))})
         return observations or previous
 
     def status(self) -> dict:

@@ -11,6 +11,10 @@ class ModelProviderError(RuntimeError):
     """Raised when a provider response cannot satisfy the structured contract."""
 
 
+class StructuredOutputError(ModelProviderError):
+    """A completed response did not contain the required JSON object."""
+
+
 class OutputLimitError(ModelProviderError):
     """A response explicitly reported output-length truncation, never a usable artifact."""
 

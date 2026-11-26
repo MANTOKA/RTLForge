@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from rtlforge.domain import SpecIR
+from rtlforge.static_quality import static_admitted
 
 
 def load_module(context_path: Path, candidate_id: str | None = None) -> dict:
@@ -22,7 +23,7 @@ def load_module(context_path: Path, candidate_id: str | None = None) -> dict:
     if not context.spec_ir or not context.task_tree_root or context.spec_ir.missing_semantics():
         raise ValueError("复用模块必须具有已澄清的 SpecIR 和 TaskTree")
     static = candidate.metadata.get("static_evaluation", {})
-    if not static.get("eligible_for_verification") or static.get("quality_score", 0) < 75:
+    if not static_admitted(static):
         raise ValueError("复用模块必须通过静态检查")
     evidence = source.parent / "verification.json"
     verification = json.loads(evidence.read_text(encoding="utf-8"))

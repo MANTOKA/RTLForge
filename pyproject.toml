@@ -43,6 +43,7 @@ py-modules = ["tool_wrapper"]
 include = ["rtlforge*"]
 
 [tool.setuptools.package-data]
+"rtlforge" = ["static_score_v2.json"]
 "rtlforge.web" = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]

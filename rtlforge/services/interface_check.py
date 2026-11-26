@@ -11,8 +11,8 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _DECLARATION_RE = re.compile(r"\b(input|output|inout)\b(?P<body>[^;]*);", re.DOTALL)
 
 
-def check_rtl_interface(path: Path, spec: SpecIR) -> dict[str, Any]:
-    """Compare one top-module declaration with the normalized SpecIR interface."""
+def check_rtl_interface(path: Path, spec: SpecIR, *, elaborated_ports=None) -> dict[str, Any]:
+    """Check the top interface and explicitly unsupported dual-edge process form."""
     source = _COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
     module = _find_module(source, spec.module_name)
     if module is None:
@@ -22,12 +22,24 @@ def check_rtl_interface(path: Path, spec: SpecIR) -> dict[str, Any]:
     actual = _parse_ansi_ports(header)
     if not actual:
         actual = _parse_non_ansi_ports(header, body)
+    if elaborated_ports is not None:
+        actual = elaborated_ports
 
     expected = {
         port.name: {"direction": port.direction.value, "width": port.width}
         for port in spec.ports
     }
     errors: list[str] = []
+    unresolved = []
+    dual_edge_clocks = [domain.clock for domain in spec.clock_domains if domain.edge == "both"]
+    if spec.clock_edge == "both" and spec.clock:
+        dual_edge_clocks.append(spec.clock)
+    for clock in dual_edge_clocks:
+        for sensitivity in re.findall(r"\balways(?:_ff)?\s*@\s*\(([^)]*)\)", body, re.DOTALL):
+            if all(re.search(rf"\b{edge}\s+{re.escape(clock)}\b", sensitivity)
+                   for edge in ("posedge", "negedge")):
+                errors.append("dual-edge FPGA contract forbids one process sensitive to both "
+                              "edges of the same clock; use synthesizable separate state ownership")
     missing = sorted(set(expected) - set(actual))
     extra = sorted(set(actual) - set(expected))
     if missing:
@@ -46,8 +58,12 @@ def check_rtl_interface(path: Path, spec: SpecIR) -> dict[str, Any]:
                 f"port {name} width is {actual_width}, expected {expected[name]['width']}"
             )
         if actual_width is None:
-            errors.append(f"port {name} width could not be resolved deterministically")
-    return _report(not errors, errors, actual, spec)
+            unresolved.append(name)
+    report = _report(not errors, errors, actual, spec)
+    if unresolved and not errors:
+        report.update(status="UNRESOLVED", category="INTERFACE_UNRESOLVED",
+                      unresolved_widths=unresolved)
+    return report
 
 
 def _report(

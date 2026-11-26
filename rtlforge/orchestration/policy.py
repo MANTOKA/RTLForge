@@ -24,11 +24,28 @@ class DebugAction(str, Enum):
     STOP = "stop"
 
 
-def validate_debug_action(context: RTLTaskContext, decision: dict, limit: int) -> DebugAction:
+def allowed_debug_actions(context: RTLTaskContext, *, synthesis_available: bool,
+                          memory_available: bool = True) -> list[str]:
+    candidate = context.candidate()
+    return [action.value for action in DebugAction if
+            (memory_available or not action.value.startswith("retrieve_")) and
+            (action is not DebugAction.ASK_USER or not context.metadata.get("autonomous_benchmark")) and
+            (action is not DebugAction.READ_SYNTHESIS_REPORT
+             or candidate.metadata.get("synthesis_result"))
+            and (action is not DebugAction.RUN_SYNTHESIS or (
+                synthesis_available and context.synthesis_constraints is not None
+                and context.metadata.get("functional_verified_candidate") == candidate.candidate_id
+            )) and (action is not DebugAction.REPAIR or context.budget.can_repair)]
+
+
+def validate_debug_action(context: RTLTaskContext, decision: dict, limit: int,
+                          *, allowed_actions: list[str] | None = None) -> DebugAction:
     """The model proposes; code enforces permissions, budgets and valid targets."""
     if not isinstance(decision, dict):
         raise ValueError("Debugger decision must be an object")
     action = DebugAction(decision.get("action"))
+    if allowed_actions is not None and action.value not in allowed_actions:
+        raise ValueError("Action unavailable in the current state; choose from allowed_actions")
     if not isinstance(decision.get("reason"), str) or not decision["reason"].strip():
         raise ValueError("Debugger must state a reason")
     if context.metadata.get("debug_action_count", 0) >= limit:
@@ -60,8 +77,7 @@ class WorkflowPolicy:
     def after_static(self, context: RTLTaskContext, result: dict) -> OperationResult:
         ops = self.operations
         outcome = EvaluationOutcome(**result)
-        score = outcome.scores.get(outcome.selected_candidate_id)
-        static_failure = not outcome.accepted or (score is not None and score < 75)
+        static_failure = not outcome.accepted
         infrastructure_failure = outcome.category in {
             "SYSTEM_ERROR",
             "TOOL_INCOMPATIBILITY",
@@ -76,14 +92,9 @@ class WorkflowPolicy:
             static_failure
             and not infrastructure_failure
             and (selected is None or selected.parent_id is None)
-            and (ops._regenerate(context, "static gate failure or static score below 75"))
+            and (ops._regenerate(context, "static gate failure or blocking static risk"))
         ):
             return OperationResult(Outcome.REGENERATE)
-        if outcome.accepted and score is not None and score < 75:
-            context.selected_candidate_id = outcome.selected_candidate_id
-            context.failure_category = "QUALITY_ERROR"
-            ops._record(context, EventType.EVAL_REJECTED, {"reason": "static score below 75"})
-            return OperationResult(Outcome.REJECTED)
         if not outcome.accepted or outcome.selected_candidate_id is None:
             ops._record(
                 context,

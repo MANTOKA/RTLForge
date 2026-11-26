@@ -22,7 +22,9 @@ RTLForge 将自然语言需求转换成 SpecIR 和 TaskTree，生成 Verilog/Sys
 - 工作版本新增 Ross：AMD 在线文档 RAG、按需读取 Skills 与全部领域示例目录；
   [安装及边界](docs/ROSS_KNOWLEDGE_ZH.md)。该功能尚未发布到 v0.3.0。
 
-控制台是以上新增能力的主要入口。Web 和批量入口保留已有功能，尚未同步全部控制台能力；
+控制台菜单6新增 [Human v2 / RTLLM 2.1选题批量测试](docs/BATCH_TESTING_ZH.md)，
+共用当前流程，简洁显示阶段、逐题验收与总用量。
+控制台是以上新增能力的主要入口。Web 和旧批量脚本保留已有功能，尚未同步全部控制台能力；
 本次发布不重构它们。项目 PDF 文档库、波形摘要、自主拆分生成全部子模块和正式消融仍待后续。
 
 ## 安装与启动（Windows PowerShell）

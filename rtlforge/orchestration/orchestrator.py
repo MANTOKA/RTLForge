@@ -90,6 +90,7 @@ class Orchestrator(WorkflowOperations):
                 result = self.perform(_STAGE_ACTION[context.current_stage], context)
                 if result.outcome is Outcome.EVALUATED:
                     result = policy.after_static(context, result.details)
+        result = self.enforce_autonomous_benchmark(context, result)
         target = _OUTCOME_STAGE[result.outcome]
         if context.current_stage is TaskStage.REPAIRING and target is TaskStage.GENERATING:
             self._transition(context, TaskStage.CLASSIFYING)

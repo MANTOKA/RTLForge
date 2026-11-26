@@ -17,6 +17,7 @@ class SynthesisConstraints:
     resource_limits: dict[str, int] = field(default_factory=dict)
     mode: str = "out_of_context"
     require_timing: bool = True
+    timing_scope: str = "core"
 
     def __post_init__(self):
         for name in ("top", "clock_port"):
@@ -35,6 +36,8 @@ class SynthesisConstraints:
             raise ValueError("only out_of_context synthesis is supported")
         if type(self.require_timing) is not bool:
             raise ValueError("require_timing must be boolean")
+        if self.timing_scope not in {"core", "io"}:
+            raise ValueError("timing_scope must be core or io")
         for key, value in self.resource_limits.items():
             if key not in {"lut", "ff", "bram", "dsp"} or type(value) is not int or value < 0:
                 raise ValueError("resource_limits requires nonnegative LUT/FF/BRAM/DSP counts")
@@ -56,6 +59,8 @@ class SynthesisConstraints:
             not self.clock_port or self.clock_period_ns is None
         ):
             questions.append("请提供时钟端口和周期（ns），或提供包含时钟定义的 XDC 路径。")
+        if self.require_timing and self.timing_scope == "io" and not self.xdc_path:
+            questions.append("I/O时序验收需提供定义输入/输出延迟及参考时钟的XDC。")
         return questions
 
 

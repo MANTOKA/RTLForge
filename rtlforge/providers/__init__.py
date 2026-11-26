@@ -4,6 +4,7 @@ from rtlforge.providers.base import (
     ModelProviderError,
     ProviderConfigurationError,
     StructuredModelProvider,
+    StructuredOutputError,
 )
 from rtlforge.providers.openai_responses import (
     OpenAIResponsesProvider,
@@ -16,4 +17,5 @@ __all__ = [
     "ProviderConfigurationError",
     "ProviderSettings",
     "StructuredModelProvider",
+    "StructuredOutputError",
 ]

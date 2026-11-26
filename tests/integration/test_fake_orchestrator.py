@@ -264,9 +264,9 @@ def test_no_progress_repair_uses_remaining_repairs_before_regeneration(
 
 
 @pytest.mark.parametrize("before, after, expected_no_progress", [
-    (60, 60, True), (60, 55, True), (10, 60, False),
+    (60, 60, False), (60, 55, False), (10, 60, False),
 ])
-def test_static_quality_repair_progress_uses_score_delta(
+def test_score_alone_does_not_establish_repair_progress(
     tmp_path: Path, before: int, after: int, expected_no_progress: bool,
 ) -> None:
     orchestrator = _orchestrator(tmp_path / "static_progress.sqlite")
@@ -286,8 +286,8 @@ def test_static_quality_repair_progress_uses_score_delta(
     assert analysis["no_progress"] is expected_no_progress
 
 
-@pytest.mark.parametrize("score, roots", [(74, 2), (75, 1), (100, 1)])
-def test_static_threshold_controls_sequential_generation(tmp_path, score, roots):
+@pytest.mark.parametrize("score, roots", [(60, 1), (74, 1), (75, 1), (100, 1)])
+def test_admitted_low_score_does_not_spend_another_candidate(tmp_path, score, roots):
     class Evaluator(FakeEvaluator):
         def evaluate(self, context):
             candidate = context.candidate()
@@ -303,6 +303,49 @@ def test_static_threshold_controls_sequential_generation(tmp_path, score, roots)
     assert result.current_stage is TaskStage.COMPLETED
     assert result.budget.generated_candidates == roots
     assert result.budget.repair_attempts == 0
+
+
+@pytest.mark.parametrize("before, after, scores, expected", [
+    (2, 1, (80, 60), False), (1, 1, (60, 90), True), (1, 2, (60, 90), True),
+])
+def test_static_repair_progress_prioritizes_blockers_over_score(tmp_path, before, after,
+                                                              scores, expected):
+    orchestrator = _orchestrator(tmp_path / "blockers.sqlite")
+    context = orchestrator.create_task("counter")
+    parent = Candidate("cand_01", "unused.v", "parent")
+    child = Candidate("cand_repair_01", "unused.v", "child", parent_id="cand_01")
+    for candidate, count, score in zip((parent, child), (before, after), scores, strict=True):
+        candidate.metadata["static_evaluation"] = {
+            "quality_score": score,
+            "scorecard": {"blocking_count": count, "gate_stage": "STATIC_SCORED"},
+        }
+    context.candidates = [parent, child]
+    context.failure_category = "QUALITY_ERROR"
+    result = orchestrator._repair_progress(context, child)
+    assert result["no_progress"] is expected
+    assert result["blocking_risk_reduction"] == before - after
+
+
+@pytest.mark.parametrize("after_lut, after_wns, expected", [
+    (105, -0.5, True), (110, -1.0, False), (115, -0.5, False),
+])
+def test_synthesis_progress_requires_constraint_improvement_without_regression(
+    tmp_path, after_lut, after_wns, expected,
+):
+    orchestrator = _orchestrator(tmp_path / "synth_progress.sqlite")
+    context = orchestrator.create_task("counter")
+    parent = Candidate("cand_01", "unused.v", "parent")
+    child = Candidate("cand_repair_01", "unused.v", "child", parent_id="cand_01")
+    for candidate, lut, wns in ((parent, 110, -1.0), (child, after_lut, after_wns)):
+        candidate.metadata["synthesis_result"] = {
+            "synthesis_status": "PASS", "constraints": {"resource_limits": {"lut": 100}},
+            "resources": {"lut": lut}, "wns_ns": wns,
+        }
+    context.candidates = [parent, child]
+    context.failure_category = "SYNTHESIS_TIMING_FAILED"
+    analysis = orchestrator._repair_progress(context, child)
+    assert analysis["synthesis_constraints_improved"] is expected
+    assert analysis["no_progress"] is not expected
 
 
 @pytest.mark.parametrize("cap", [1, 2, 3])
@@ -366,6 +409,21 @@ def test_unchanged_debugger_retries_with_remaining_repair_budget(tmp_path):
     assert result.selected_candidate_id == "cand_repair_02"
 
 
+def test_second_unchanged_repair_ends_same_candidate_early(tmp_path):
+    from rtlforge.agents.validation import RepairNoProgressError
+
+    class Debugger(FakeDebugger):
+        def repair(self, context, candidate):
+            raise RepairNoProgressError("Debugger returned an unchanged candidate")
+
+    orchestrator = _orchestrator(tmp_path / "unchanged_twice.sqlite", FakeVerifier(always_fail=True))
+    orchestrator.debugger = Debugger()
+    context = orchestrator.create_task("counter", budget=Budget(max_repairs=3))
+    result = orchestrator.run_task(context.task_id)
+    assert result.failure_category == "REPAIR_NO_PROGRESS"
+    assert result.budget.repair_attempts == 2
+
+
 def test_unchanged_functional_repair_preserves_no_progress_for_next_prompt(tmp_path):
     from rtlforge.agents.validation import RepairNoProgressError
 
@@ -389,7 +447,7 @@ def test_unchanged_functional_repair_preserves_no_progress_for_next_prompt(tmp_p
             return super().repair(context, candidate)
 
     orchestrator = _orchestrator(
-        tmp_path / "unchanged_functional.sqlite", FakeVerifier(failures_before_pass=1)
+        tmp_path / "unchanged_functional.sqlite", FakeVerifier(failures_before_pass=2)
     )
     orchestrator.evaluator = Evaluator()
     debugger = Debugger()

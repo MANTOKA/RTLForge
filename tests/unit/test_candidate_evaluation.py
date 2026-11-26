@@ -57,7 +57,12 @@ class RecordingRunner:
         candidate_id = candidate_path.parent.name
         self.calls.append((candidate_id, action))
         status = "FAIL" if (candidate_id, action) in self.failures else "PASS"
-        return _tool_result(action, status=status, score=self.scores[candidate_id])
+        result = _tool_result(action, status=status, score=self.scores[candidate_id])
+        if action == "eval_quality" and self.scores[candidate_id] < 100:
+            result["errors"] = [{"severity": "WARNING", "type": "WIDTH",
+                                 "file": str(candidate_path), "line": 2,
+                                 "message": "Width mismatch"}]
+        return result
 
 
 class ToolIncompatibilityRunner(RecordingRunner):
@@ -115,11 +120,11 @@ def test_static_evaluator_selects_highest_quality_passing_candidate(tmp_path: Pa
 
     assert outcome.accepted is True
     assert outcome.selected_candidate_id == "cand_02"
-    assert outcome.scores == {"cand_01": 85.0, "cand_02": 100.0}
+    assert outcome.scores == {"cand_01": 90.0, "cand_02": 100.0}
     assert len(runner.calls) == 6
     report = json.loads((runs_root / context.task_id / "static_evaluation.json").read_text())
     assert report["candidates"]["cand_01"]["accepted"] is True
-    assert report["candidates"]["cand_01"]["scorecard"]["config_version"] == "score-v1-test"
+    assert report["candidates"]["cand_01"]["scorecard"]["config_version"] == "score-v2"
     assert report["candidates"]["cand_01"]["scorecard"]["gate_stage"] == "STATIC_SCORED"
     assert (runs_root / context.task_id / "tool_runs" / "cand_02_lint.json").is_file()
     assert (runs_root / context.task_id / "tool_runs" / "cand_02_interface.json").is_file()
@@ -132,7 +137,7 @@ def test_sequential_evaluation_does_not_reselect_previous_root(tmp_path: Path) -
     runner = RecordingRunner({"cand_01": 100, "cand_02": 80})
     outcome = StaticCandidateEvaluator(runner, runs_root).evaluate(context)
     assert outcome.selected_candidate_id == "cand_02"
-    assert outcome.scores == {"cand_02": 80.0}
+    assert outcome.scores == {"cand_02": 90.0}
     assert context.metadata["verification_order"] == ["cand_02"]
     assert len(runner.calls) == 3
 
@@ -184,16 +189,16 @@ def test_static_evaluator_rejects_interface_mismatch_before_eda(tmp_path: Path) 
     assert report["results"]["interface"]["category"] == "INTERFACE_MISMATCH"
 
 
-def test_static_evaluator_enforces_configured_threshold(tmp_path: Path) -> None:
+def test_static_evaluator_uses_current_policy_not_untrusted_numeric_score(tmp_path: Path) -> None:
     context, runs_root = _context_with_candidates(tmp_path)
     runner = RecordingRunner({"cand_01": 74, "cand_02": 75})
-
     outcome = StaticCandidateEvaluator(runner, runs_root).evaluate(context)
-
-    assert outcome.selected_candidate_id == "cand_02"
-    rejected = context.candidates[0].metadata["static_evaluation"]
-    assert rejected["accepted"] is False
-    assert "below threshold" in rejected["reason"]
+    assert outcome.accepted is True
+    assert outcome.selected_candidate_id == "cand_01"
+    report = context.candidates[0].metadata["static_evaluation"]
+    assert report["accepted"] is True
+    assert report["quality_score"] == 90
+    assert report["results"]["eval_quality"]["tool_metrics"]["score"] == 74
 
 
 def test_below_threshold_candidates_remain_as_verification_fallbacks(tmp_path: Path) -> None:
@@ -225,6 +230,104 @@ def test_verilator_incompatibility_does_not_reject_iverilog_compilable_rtl(
     report = context.candidates[0].metadata["static_evaluation"]
     assert report["eligible_for_verification"] is True
     assert "tool incompatibility" in report["reason"].lower()
+
+
+class DiagnosticRunner(RecordingRunner):
+    def __init__(self, rules, failures=None):
+        super().__init__({"cand_01": 100}, failures)
+        self.rules = rules
+
+    def run(self, action, candidate_path):
+        result = super().run(action, candidate_path)
+        if action in {"lint", "eval_quality"}:
+            result["errors"] = [
+                {"type": rule, "severity": "WARNING", "file": str(candidate_path),
+                 "line": line, "message": f"{rule} diagnostic {line}"}
+                for line, rule in enumerate(self.rules, 1)
+            ]
+        return result
+
+
+def test_advisory_low_score_enters_verification_and_duplicate_tools_do_not_double_count(tmp_path):
+    context, runs = _context_with_candidates(tmp_path)
+    context.candidates = context.candidates[:1]
+    result = StaticCandidateEvaluator(DiagnosticRunner(["WIDTH"] * 4), runs).evaluate(context)
+    report = context.candidates[0].metadata["static_evaluation"]
+    assert result.accepted is True
+    assert report["quality_score"] == 60
+    assert report["threshold_passed"] is False
+    assert report["scorecard"]["risk_count"] == 4
+
+
+def test_high_score_blocker_requires_code_bound_explicit_review(tmp_path):
+    context, runs = _context_with_candidates(tmp_path)
+    context.candidates = context.candidates[:1]
+    evaluator = StaticCandidateEvaluator(DiagnosticRunner(["MULTIDRIVEN"]), runs)
+    assert evaluator.evaluate(context).accepted is False
+    candidate = context.candidates[0]
+    card = candidate.metadata["static_evaluation"]["scorecard"]
+    assert card["static_quality_score"] == 75
+    context.metadata["static_reviews"] = [{
+        "diagnostic_id": card["blocking_diagnostics"][0]["diagnostic_id"],
+        "code_hash": candidate.code_hash, "reviewer": "test reviewer",
+        "reason": "Explicitly reviewed separate bit-slice drivers",
+    }]
+    assert evaluator.evaluate(context).accepted is True
+    assert candidate.metadata["static_evaluation"]["scorecard"]["diagnostics"][0]["reviewed"]
+    context.metadata["static_reviews"][0]["code_hash"] = "outdated-source-hash"
+    assert evaluator.evaluate(context).accepted is False
+
+
+def test_review_does_not_bypass_compile_gate(tmp_path):
+    context, runs = _context_with_candidates(tmp_path)
+    context.candidates = context.candidates[:1]
+    runner = DiagnosticRunner(["LATCH"], {("cand_01", "compile")})
+    evaluator = StaticCandidateEvaluator(runner, runs)
+    evaluator.evaluate(context)
+    candidate = context.candidates[0]
+    card = candidate.metadata["static_evaluation"]["scorecard"]
+    context.metadata["static_reviews"] = [{
+        "diagnostic_id": card["blocking_diagnostics"][0]["diagnostic_id"],
+        "code_hash": candidate.code_hash, "reviewer": "test", "reason": "intentional latch",
+    }]
+    result = evaluator.evaluate(context)
+    assert result.accepted is False
+    assert result.category == "SYNTAX_ERROR"
+
+
+def test_invalid_policy_is_infrastructure_failure_before_tool_calls(tmp_path, monkeypatch):
+    context, runs = _context_with_candidates(tmp_path)
+    monkeypatch.setenv("RTLFORGE_SCORE_CONFIG", str(tmp_path / "missing.json"))
+    runner = RecordingRunner({"cand_01": 100, "cand_02": 100})
+    result = StaticCandidateEvaluator(runner, runs).evaluate(context)
+    assert result.category == "SYSTEM_ERROR"
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_quality_reuses_lint_only_for_identical_source_hashes(tmp_path, stale):
+    context, runs = _context_with_candidates(tmp_path)
+    context.candidates = context.candidates[:1]
+
+    class CombinedRunner(RecordingRunner):
+        def run(self, action, candidate_path):
+            result = super().run(action, candidate_path)
+            if action == "lint":
+                result["metrics"] = {
+                    "static_analysis": "lint-and-quality-v1",
+                    "input_hashes": ["stale" if stale else sha256(
+                        candidate_path.read_bytes()
+                    ).hexdigest()],
+                }
+            return result
+
+    runner = CombinedRunner({"cand_01": 100})
+    assert StaticCandidateEvaluator(runner, runs).evaluate(context).accepted
+    assert [action for _, action in runner.calls] == (
+        ["lint", "compile", "eval_quality"] if stale else ["lint", "compile"]
+    )
+    report = context.candidates[0].metadata["static_evaluation"]
+    assert (report["results"]["eval_quality"].get("reused_from") == "lint") is not stale
 
 
 def test_docker_runner_rejects_artifacts_outside_runs_root(tmp_path: Path) -> None:

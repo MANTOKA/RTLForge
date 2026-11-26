@@ -12,6 +12,7 @@ from rtlforge.providers.base import (
     ModelProviderError,
     OutputLimitError,
     ProviderConfigurationError,
+    StructuredOutputError,
 )
 from rtlforge.providers.usage import capture_response
 
@@ -334,7 +335,7 @@ class OpenAIResponsesProvider:
                 f"provider request failed: {type(error).__name__}: {error}"
             ) from error
         if not isinstance(output_text, str) or not output_text.strip():
-            raise ModelProviderError(f"provider returned no output_text (status={status})")
+            raise StructuredOutputError(f"provider returned no output_text (status={status})")
         try:
             payload = json.loads(_unwrap_known_json_wrappers(output_text))
         except json.JSONDecodeError as error:
@@ -345,7 +346,7 @@ class OpenAIResponsesProvider:
             preview = output_text.strip().replace("\r", "\\r").replace("\n", "\\n")
             if len(preview) > 240:
                 preview = f"{preview[:240]}..."
-            raise ModelProviderError(
+            raise StructuredOutputError(
                 "provider output_text is not valid JSON "
                 "(including supported <think> and Markdown JSON wrappers); "
                 f"status={status}, line={error.lineno}, column={error.colno}, "
@@ -354,5 +355,5 @@ class OpenAIResponsesProvider:
                 f"preview={preview!r}"
             ) from error
         if not isinstance(payload, dict):
-            raise ModelProviderError("provider structured output must be a JSON object")
+            raise StructuredOutputError("provider structured output must be a JSON object")
         return payload

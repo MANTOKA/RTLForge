@@ -101,7 +101,9 @@ class FakeDocSearch:
 def test_model_selects_skill_docs_and_example_before_generation(tmp_path):
     catalog = catalog_fixture(tmp_path)
     docs = FakeDocSearch()
-    service = KnowledgeService(catalog, doc_search=docs, evidence_root=tmp_path / "runs")
+    events = []
+    service = KnowledgeService(catalog, doc_search=docs, evidence_root=tmp_path / "runs",
+                               emit=events.append)
     provider = ScriptedProvider(
         action("search_skills", query="lint"),
         action("load_skill", entry="skill:vivado-rtl-lint"),
@@ -126,11 +128,22 @@ def test_model_selects_skill_docs_and_example_before_generation(tmp_path):
     )
     assert "SECRET_GOLDEN" not in str(provider.requests)
     assert not list(tmp_path.rglob("DESIGN_PATTERN.sqlite"))
+    assert [e["role"] for e in events if e["kind"] == "knowledge_begin"] == [
+        "planner", "generator",
+    ]
+    results = [e for e in events if e["kind"] == "knowledge_result"]
+    assert len(results) == 5
+    assert all(e["duration_ms"] >= 0 for e in results)
+    assert results[0]["hits"] >= 1
+    assert results[1]["selected"] == "skill:vivado-rtl-lint"
+    assert results[2]["sources"] == ["https://docs.amd.com/r/2026.1/ug901"]
+    assert "content" not in str(events)
 
 
 def test_task_budget_and_rejected_request_redaction(tmp_path):
+    events = []
     service = KnowledgeService(catalog_fixture(tmp_path), evidence_root=tmp_path / "runs",
-                               doc_search=AMDDocSearch(), max_calls_per_task=1)
+                               doc_search=AMDDocSearch(), max_calls_per_task=1, emit=events.append)
     secret = "sk-" + "a"*32
     context = RTLTaskContext("redaction", "counter")
     provider = ScriptedProvider(action("search_docs", query=secret))
@@ -139,6 +152,8 @@ def test_task_budget_and_rejected_request_redaction(tmp_path):
     saved = (tmp_path / "runs/redaction/knowledge/call_001.json").read_text(encoding="utf-8")
     assert secret not in saved
     assert secret not in json.dumps(context.to_dict())
+    assert secret not in str(events)
+    assert events[-1]["kind"] == "knowledge_done" and events[-1]["calls"] == 0
     assert len(provider.requests) == 1
     context.metadata["knowledge_snapshot"] = "other"
     with pytest.raises(ValueError, match="snapshot"):

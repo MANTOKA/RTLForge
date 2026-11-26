@@ -6,7 +6,7 @@
 |---|---|
 | 已实现并有工程验证 | 合同澄清、LangGraph执行/恢复、候选验证修复、控制台、分类Memory |
 | 本轮新增并已验证 | 候选续跑、输出扩容、通用模块复用、Vivado MCP综合反馈 |
-| 保留可用但未全面同步 | Web、Human v2/RTLLM批量和旧Orchestrator |
+| 保留可用但未全面同步 | Web、Human v2/RTLLM旧批量脚本和旧Orchestrator；新控制台菜单6批量共用当前流程 |
 | 原书未完成 | Docker Compose、异步Memory整理、正式评分/Router/Memory收益消融 |
 | v0.3.0之后本地新增 | Ross AMD在线RAG、全部领域Skills/示例按需加载；尚未发布 |
 | 后续扩展未完成 | 项目PDF文档库、VCD摘要、自主拆分生成子模块及自动集成 |

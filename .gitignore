@@ -44,6 +44,9 @@ data/benchmarks/*
 
 # Local drafts and RS decoder coursework are not part of the public project.
 docs/drafts/
+ppt_projects/
+thesis_docs/
+项目架构_1030.png
 experiments/local-rs/
 docs/RS272257_*.md
 tests/integration/test_rs_harness.py
@@ -54,6 +57,7 @@ rtlforge/benchmarks/rs_reference.py
 rtlforge/benchmarks/rs_synth.tcl
 rtlforge/benchmarks/rs_decoder_inputs.py
 rtlforge/benchmarks/rs_decoder_tb.py
+rtlforge/benchmarks/dsh_rs_decoder.py
 rtlforge/memory/import_rs_interventions.py
 rtlforge/memory/publish_rs_repair.py
 tests/integration/test_rs_decoder_checker.py

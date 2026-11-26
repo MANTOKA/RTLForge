@@ -43,7 +43,7 @@ def docker_image() -> str:
     if existing_image:
         return existing_image
     docker = _docker_binary()
-    result = _run([docker, "build", "-t", IMAGE, str(REPO_ROOT)], timeout=600)
+    result = _run([docker, "build", "-t", IMAGE, str(REPO_ROOT)], timeout=3600)
     assert result.returncode == 0, result.stdout + result.stderr
     return IMAGE
 
@@ -256,14 +256,57 @@ def test_quality_evaluation_returns_deterministic_metrics(docker_image: str) -> 
     result = _wrapper(docker_image, "eval_quality", "human_v2_prob035/TopModule.v")
 
     assert result["status"] == "PASS"
-    assert result["metrics"] == {
-        "score": 100,
-        "threshold": 75,
-        "config_version": "score-v1",
-        "error_count": 0,
-        "warning_count": 0,
-        "deductions": [],
-    }
+    metrics = result["metrics"]
+    assert metrics["score"] == 100
+    assert metrics["config_version"] == "score-v2"
+    assert metrics["threshold_mode"] == "advisory"
+    assert metrics["blocking_count"] == 0
+    assert metrics["error_count"] == metrics["warning_count"] == 0
+    assert metrics["deductions"] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("body, accepted, rule", [
+    ("always @* if(clk) count=data;", False, "LATCH"),
+    ("always @(posedge clk) count<=count+4'd1; "
+     "always @(negedge clk) count<=4'd0;", False, "MULTIDRIVEN"),
+    ("always @(posedge clk) count<=count+4'd1;", True, "UNUSED"),
+    ("", False, "UNDRIVEN"),
+    ("assign count=4'd0;", False, "UNUSED"),
+])
+def test_real_static_policy_routes_structural_and_style_diagnostics(
+    tmp_path, docker_image, body, accepted, rule,
+):
+    from hashlib import sha256
+
+    from rtlforge.domain import PortDirection, PortSpec
+    from rtlforge.services import DockerEDARunner, StaticCandidateEvaluator
+    from tests.unit.test_candidate_evaluation import _context_with_candidates
+
+    context, runs = _context_with_candidates(tmp_path)
+    context.candidates = context.candidates[:1]
+    candidate = context.candidates[0]
+    path = Path(candidate.artifact_path)
+    data_port = "input wire [3:0] data," if rule == "LATCH" else ""
+    if rule == "LATCH":
+        context.spec_ir.ports.append(PortSpec("data", PortDirection.INPUT, 4))
+    elif rule == "UNUSED":
+        data_port = "".join(f"input wire spare_{i}," for i in range(8))
+        context.spec_ir.ports.extend(PortSpec(f"spare_{i}", PortDirection.INPUT) for i in range(8))
+    path.write_text("module counter(input wire clk," + data_port + "output reg [3:0] count); "
+                    + body + " endmodule\n")
+    candidate.code_hash = sha256(path.read_bytes()).hexdigest()
+    outcome = StaticCandidateEvaluator(DockerEDARunner(runs, image=docker_image), runs).evaluate(
+        context,
+    )
+    report = candidate.metadata["static_evaluation"]
+    assert outcome.accepted is accepted
+    assert any(item["rule"].startswith(rule) for item in report["scorecard"]["diagnostics"])
+    assert all(item["scope"] == "top" for item in report["scorecard"]["diagnostics"])
+    if accepted:
+        assert report["quality_score"] == 90
+    elif rule == "MULTIDRIVEN":
+        assert report["quality_score"] == 75
 
 
 @pytest.mark.integration
@@ -276,3 +319,31 @@ def test_yosys_benchmark_returns_structural_metrics(docker_image: str) -> None:
     assert result["metrics"]["wire_bits"] > 0
     assert result["metrics"]["cell_count"] > 0
     assert result["metrics"]["scope"] == "structural_only_no_sta"
+
+
+@pytest.mark.integration
+def test_yosys_slang_handles_systemverilog_and_source_paths_with_spaces(tmp_path, docker_image):
+    from rtlforge.services import DockerEDARunner
+
+    folder = tmp_path / "path with spaces"
+    folder.mkdir()
+    source = folder / "typed module.sv"
+    source.write_text("""module top(input logic clk,rst, output logic [1:0] q);
+typedef enum logic [1:0] {IDLE, ACTIVE, DONE} state_t;
+state_t state;
+always_ff @(posedge clk) begin
+  if(rst) state<=IDLE;
+  else case(state)
+    IDLE: state<=ACTIVE;
+    ACTIVE: state<=DONE;
+    default: state<=IDLE;
+  endcase
+end
+assign q=state;
+endmodule
+""")
+    result = DockerEDARunner(tmp_path, image=docker_image).run("benchmark", source)
+    assert result["status"] == "PASS", result.get("stderr")
+    assert result["metrics"]["frontend"] == "slang"
+    assert result["metrics"]["metric_scope"] == "design"
+    assert result["metrics"]["cell_count"] > 0

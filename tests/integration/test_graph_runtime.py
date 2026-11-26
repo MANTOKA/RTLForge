@@ -100,7 +100,7 @@ def test_planner_clarification_round_trip_versions_contract_before_tb_and_coder(
     initial, partial, ready = (counter_plan_payload() for _ in range(3))
     initial["clock_edge"] = initial["reset_kind"] = None
     partial["clock_edge"] = None
-    first_provider = ScriptedProvider(initial)
+    first_provider = ScriptedProvider(initial, initial)
     tb_contracts, coder_contracts = [], []
 
     class ContractTestbench(StubTestbench):
@@ -127,7 +127,7 @@ def test_planner_clarification_round_trip_versions_contract_before_tb_and_coder(
     assert {row["field"] for row in question["questions"]} == {"clock_edge", "reset_kind"}
     first.close()
 
-    provider = ScriptedProvider(partial, ready)
+    provider = ScriptedProvider(partial, partial, ready)
     second = make_graph(tmp_path, planner=RealPlanner(provider), testbench_agent=tb,
                         generator=ContractCoder())
     # Restart must retain the question and must not execute Planner without an answer.
@@ -179,7 +179,7 @@ def test_legacy_planner_can_pause_and_resume_with_the_same_contract_gate(tmp_pat
                             debugger=FakeDebugger(), evaluator=FakeEvaluator(),
                             verifier=FakeVerifier(), store=store)
 
-    first = legacy(ScriptedProvider(draft))
+    first = legacy(ScriptedProvider(draft, draft))
     task = first.create_task("counter")
     assert first.run_task(task.task_id).current_stage is TaskStage.WAITING_FOR_USER
     second = legacy(ScriptedProvider(ready))
@@ -199,7 +199,7 @@ def test_planner_answer_can_resume_in_a_separate_python_process(tmp_path):
 
     draft = counter_plan_payload()
     draft["reset_kind"] = None
-    graph = make_graph(tmp_path, planner=RealPlanner(ScriptedProvider(draft)))
+    graph = make_graph(tmp_path, planner=RealPlanner(ScriptedProvider(draft, draft)))
     task = graph.create_task("counter")
     assert graph.run_task(task.task_id).current_stage is TaskStage.WAITING_FOR_USER
     graph.close()
@@ -361,12 +361,14 @@ def test_invalid_agent_actions_are_rejected_before_execution(tmp_path, action):
     graph = make_graph(
         tmp_path,
         verifier=FakeVerifier(always_fail=True),
-        debugger=ChoosingDebugger(action),
+        debugger=ChoosingDebugger(action, action, action),
     )
-    task = graph.create_task("counter")
+    task = graph.create_task("counter", budget=Budget(max_repairs=1))
     result = graph.run_task(task.task_id)
-    assert result.failure_category == "POLICY_VIOLATION"
-    assert result.budget.repair_attempts == 0
+    assert result.failure_category == "BUDGET_EXHAUSTED"
+    assert result.budget.repair_attempts == 1
+    assert len(result.metadata["debug_action_rejections"]) == 3
+    assert all(r["action"] == "UNRECOGNIZED" for r in result.metadata["debug_action_rejections"])
     graph.close()
 
 
@@ -374,13 +376,13 @@ def test_investigation_loop_has_a_hard_action_budget(tmp_path):
     graph = make_graph(
         tmp_path,
         verifier=FakeVerifier(always_fail=True),
-        max_debug_actions=2,
-        debugger=ChoosingDebugger("read_diagnostics", "read_diagnostics"),
+        max_debug_actions=1,
+        debugger=ChoosingDebugger("read_diagnostics"),
     )
     task = graph.create_task("counter")
     result = graph.run_task(task.task_id)
     assert result.failure_category == "BUDGET_EXHAUSTED"
-    assert result.metadata["debug_action_count"] == 2
+    assert result.metadata["debug_action_count"] == 1
     assert result.budget.repair_attempts == 0
     graph.close()
 

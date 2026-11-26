@@ -44,6 +44,7 @@ def test_runtime_env_overrides_saved_and_preserves_unspecified():
         "RTLFORGE_VIVADO_TIMEOUT_SECONDS": "2000", "RTLFORGE_SYNTHESIS_ENABLED": "true",
         "RTLFORGE_SYNTHESIS_PART": "xc7a12ticsg325-1L",
         "RTLFORGE_SYNTHESIS_CLOCK_PERIOD_NS": "10", "RTLFORGE_SYNTHESIS_MAX_LUT": "0",
+        "RTLFORGE_SYNTHESIS_TIMING_SCOPE": "io",
         "RTLFORGE_ROSS_ENABLED": "1", "RTLFORGE_ROSS_CALLS_PER_ROLE": "3",
         "RTLFORGE_ROSS_CALLS_PER_TASK": "5", "RTLFORGE_AMD_DOC_TOP_K": "2",
         "RTLFORGE_AMD_DOC_ALPHA": "0.4", "RTLFORGE_AMD_DOC_TIMEOUT_SECONDS": "30",
@@ -54,6 +55,7 @@ def test_runtime_env_overrides_saved_and_preserves_unspecified():
     assert result.eda_timeout_seconds == 240 and result.vivado_timeout_seconds == 2000
     assert result.synthesis["clock_port"] == "clk"
     assert result.synthesis["clock_period_ns"] == 10
+    assert result.synthesis["timing_scope"] == "io"
     assert result.synthesis["resource_limits"] == {"lut": 0}
     assert result.ross_enabled and result.ross_calls_per_role == 3
     assert result.ross_calls_per_task == 5 and result.amd_doc_top_k == 2
@@ -230,7 +232,7 @@ def test_template_contains_only_implemented_variables():
     supported |= {f"RTLFORGE_{role.upper()}_{key}" for role in ROLES for key in MODEL_KEYS}
     supported |= {"RTLFORGE_AMD_DOC_TOKEN", "RTLFORGE_SYNTHESIS_ENABLED"}
     supported |= {"RTLFORGE_SYNTHESIS_" + key for key in (
-        "PART", "CLOCK_PORT", "CLOCK_PERIOD_NS", "XDC_PATH", "REQUIRE_TIMING",
+        "PART", "CLOCK_PORT", "CLOCK_PERIOD_NS", "XDC_PATH", "REQUIRE_TIMING", "TIMING_SCOPE",
         "MAX_LUT", "MAX_FF", "MAX_BRAM", "MAX_DSP",
     )}
     assert set(template) <= supported

@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from rtlforge.providers.base import StructuredModelProvider
+from rtlforge.providers.base import StructuredModelProvider, StructuredOutputError
 
 _task: ContextVar[Any] = ContextVar("model_call_task", default=None)
 _response: ContextVar[dict | None] = ContextVar("model_call_response", default=None)
@@ -69,7 +69,7 @@ def model_call_task(context):
 
 
 class RecordingProvider:
-    """Observe the existing structured contract without changing Agent logic."""
+    """Account each attempt and allow one JSON-format correction per task."""
 
     def __init__(self, provider: StructuredModelProvider, *, role: str) -> None:
         self.provider = provider
@@ -77,6 +77,27 @@ class RecordingProvider:
         self.calls: list[dict] = []
 
     def generate_structured(self, **kwargs: Any) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return self._generate_once(format_attempt=attempt, **kwargs)
+            except StructuredOutputError:
+                if attempt == 1:
+                    raise
+                context = _task.get()
+                if context is not None:
+                    used = context.metadata.get("format_corrections_used", 0)
+                    if used >= 1:
+                        raise
+                    context.metadata["format_corrections_used"] = used + 1
+                kwargs = {**kwargs, "instructions": kwargs["instructions"] + (
+                    "\nFORMAT CORRECTION: the previous completed response was not a valid JSON "
+                    "object. This is the only format-correction retry. Return exactly one complete "
+                    "JSON object matching the supplied schema. No prose, Markdown or thinking "
+                    "text. "
+                    "Preserve the original task and constraints."
+                )}
+
+    def _generate_once(self, *, format_attempt: int, **kwargs: Any) -> dict[str, Any]:
         context = _task.get()
         settings = getattr(self.provider, "settings", None)
         sampling = (settings.sampling_configuration()
@@ -86,7 +107,10 @@ class RecordingProvider:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "task_id": context.task_id if context is not None else None,
             "role": self.role,
+            "stage": getattr(getattr(context, "current_stage", None), "value", None),
             "schema_name": kwargs["schema_name"],
+            "format_attempt": format_attempt,
+            "retry_kind": "format_correction" if format_attempt else None,
             "model": _get(settings, "model"),
             "input_tokens": None, "output_tokens": None, "cached_input_tokens": None,
             "request_id": None, "response_id": None,
@@ -112,6 +136,8 @@ class RecordingProvider:
         except Exception as error:
             record["status"] = "ERROR"
             record["error_type"] = type(error).__name__
+            if isinstance(error, StructuredOutputError):
+                record["error_category"] = "PROVIDER_FORMAT_ERROR"
             cause = error.__cause__ or error
             record["request_id"] = record["request_id"] or getattr(cause, "request_id", None)
             raise

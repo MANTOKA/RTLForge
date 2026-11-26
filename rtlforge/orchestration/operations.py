@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from enum import Enum
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ from rtlforge.orchestration.storage import SQLiteTaskStore
 from rtlforge.providers import ModelProviderError
 from rtlforge.providers.usage import RecordingProvider, model_call_task
 from rtlforge.services.reflection_router import AdaptiveReflectionRouter
+from rtlforge.static_quality import static_gate_rank
 
 
 class Outcome(str, Enum):
@@ -178,7 +180,11 @@ class WorkflowOperations:
         except BudgetExceeded as error:
             return self._budget_exhausted(context, str(error))
         except ModelProviderError as error:
-            return self._fail(context, "SYSTEM_ERROR", str(error))
+            from rtlforge.providers.base import StructuredOutputError
+
+            category = ("PROVIDER_FORMAT_ERROR" if isinstance(error, StructuredOutputError)
+                        else "SYSTEM_ERROR")
+            return self._fail(context, category, str(error))
         except AgentOutputError as error:
             category = "PLANNER_OUTPUT_ERROR" if action == "plan" else "ORCHESTRATION_ERROR"
             return self._fail(context, category, str(error))
@@ -219,6 +225,7 @@ class WorkflowOperations:
         context.metadata.pop("pending_clarifications", None)
         context.metadata.pop("pause_reason", None)
         context.metadata.pop("clarification_question", None)
+        started = perf_counter()
         if self.memory_store is not None and self.memory_mode != "off":
             context.metadata["retrieved_design_patterns"] = (
                 self.memory_store.retrieve_design_patterns(
@@ -227,6 +234,10 @@ class WorkflowOperations:
                     limit=3,
                 )
             )
+        self._record_memory_retrieval(
+            context, "generator", ["DESIGN_PATTERN"],
+            context.metadata.get("retrieved_design_patterns", []), started,
+        )
         self._record(
             context,
             EventType.PLAN_DONE,
@@ -368,15 +379,23 @@ class WorkflowOperations:
             return self._fail(context, "POLICY_VIOLATION",
                               "Synthesis needs fresh functional checks")
         if context.spec_ir:
+            if context.spec_ir.simulation_only:
+                return self._fail(context, "SYNTHESIS_NOT_APPLICABLE",
+                                  "The contract describes a simulation-only model")
+            if (len(context.spec_ir.clock_domains) > 1 and constraints.require_timing
+                    and not constraints.xdc_path):
+                return self._wait_synthesis(context, "多时钟域时序验收需提供显式 XDC。")
             if constraints.top and constraints.top != context.spec_ir.module_name:
-                return self._fail(context, "SYNTHESIS_CONSTRAINT_ERROR", "Top differs from SpecIR")
+                return self._wait_synthesis(context, "Top differs from the confirmed interface")
             constraints.top = constraints.top or context.spec_ir.module_name
             constraints.clock_port = constraints.clock_port or context.spec_ir.clock
             if constraints.clock_port and not any(
                 port.name == constraints.clock_port and port.direction.value == "input"
                 and port.width == 1 for port in context.spec_ir.ports
             ):
-                return self._fail(context, "SYNTHESIS_CONSTRAINT_ERROR", "Invalid clock port")
+                return self._wait_synthesis(
+                    context, "指定的时钟端口不在已确认接口中。组合电路请提供虚拟时钟及I/O XDC，"
+                    "或明确选择不做时序验收并清空clock_port。")
         questions = constraints.missing()
         if questions:
             context.metadata.update(
@@ -393,10 +412,10 @@ class WorkflowOperations:
         if result.status != "PASS":
             context.failure_category = result.category
             context.metadata.pop("final_status", None)
-            if result.category == "SYNTHESIS_CONSTRAINT_ERROR":
+            if result.category in {"SYNTHESIS_CONSTRAINT_ERROR", "SYNTHESIS_NO_TIMING_PATHS"}:
                 context.metadata.update(
                     pause_reason="synthesis_constraints",
-                    clarification_question="综合时序约束不完整，请核对时钟定义与 XDC。\n"
+                    clarification_question="请核对综合时序范围、时钟定义与XDC。\n"
                     + "\n".join(result.diagnostics),
                 )
                 return OperationResult(Outcome.WAIT)
@@ -407,6 +426,12 @@ class WorkflowOperations:
         context.metadata.update(
             final_status="generated_tb_pass_await_manual", pause_reason="generated_tb_review",
         )
+        return OperationResult(Outcome.WAIT)
+
+    def _wait_synthesis(self, context: RTLTaskContext, question: str) -> OperationResult:
+        context.failure_category = "SYNTHESIS_CONSTRAINT_ERROR"
+        context.metadata.update(pause_reason="synthesis_constraints",
+                                clarification_question=question)
         return OperationResult(Outcome.WAIT)
 
     def _regenerate(self, context: RTLTaskContext, reason: str) -> bool:
@@ -507,6 +532,42 @@ class WorkflowOperations:
             if isinstance(before_score, (int, float)) and isinstance(after_score, (int, float))
             else None
         )
+        before_card = before_report.get("scorecard", {})
+        after_card = after_report.get("scorecard", {})
+        before_blockers = before_card.get("blocking_count")
+        after_blockers = after_card.get("blocking_count")
+        blocker_delta = (
+            before_blockers - after_blockers
+            if isinstance(before_blockers, int) and isinstance(after_blockers, int) else None
+        )
+        before_gate = static_gate_rank(before_card.get("gate_stage", ""))
+        after_gate = static_gate_rank(after_card.get("gate_stage", ""))
+        before_synthesis = parent.metadata.get("synthesis_result", {})
+        after_synthesis = candidate.metadata.get("synthesis_result", {})
+        synthesis_improved = None
+        if (before_synthesis and after_synthesis
+                and before_synthesis.get("constraints") == after_synthesis.get("constraints")
+                and before_synthesis.get("synthesis_status") == "PASS"
+                and after_synthesis.get("synthesis_status") == "PASS"):
+            def violations(result):
+                values = {}
+                for resource, limit in result.get("constraints", {}).get(
+                    "resource_limits", {}
+                ).items():
+                    used = result.get("resources", {}).get(resource)
+                    if isinstance(used, (int, float)):
+                        values[resource] = max(used - limit, 0)
+                if isinstance(result.get("wns_ns"), (int, float)):
+                    values["timing_wns"] = max(-result["wns_ns"], 0)
+                return values
+
+            old_violations = violations(before_synthesis)
+            new_violations = violations(after_synthesis)
+            if old_violations and old_violations.keys() == new_violations.keys():
+                synthesis_improved = (
+                    all(new_violations[key] <= old for key, old in old_violations.items())
+                    and any(new_violations[key] < old for key, old in old_violations.items())
+                )
         return {
             "candidate_id": candidate.candidate_id,
             "parent_id": candidate.parent_id,
@@ -516,12 +577,18 @@ class WorkflowOperations:
             "before_static_score": before_score,
             "after_static_score": after_score,
             "static_score_gain": score_gain,
+            "blocking_risk_reduction": blocker_delta,
+            "static_gate_advanced": after_gate > before_gate,
+            "synthesis_constraints_improved": synthesis_improved,
             "no_progress": (
                 (delta is not None and delta <= 0)
+                or ((context.failure_category or "").startswith("SYNTHESIS_")
+                    and synthesis_improved is False)
                 or (
                     context.failure_category == "QUALITY_ERROR"
-                    and score_gain is not None
-                    and score_gain <= 0
+                    and blocker_delta is not None
+                    and blocker_delta <= 0
+                    and after_gate <= before_gate
                 )
             ),
             "previous_rationale": candidate.metadata.get("rationale"),
@@ -627,8 +694,12 @@ class WorkflowOperations:
         self, context: RTLTaskContext, feedback: dict,
         *, memory_types: tuple[str, ...] | None = None,
     ) -> None:
+        started = perf_counter()
         if self.memory_store is None or self.memory_mode == "off":
             context.metadata.pop("retrieved_memories", None)
+            self._record_memory_retrieval(
+                context, "debugger", list(memory_types or ()), [], started,
+            )
             return
         memories = self.memory_store.retrieve(
             error_signature=self._error_signature(context, feedback),
@@ -640,6 +711,16 @@ class WorkflowOperations:
             limit=3,
         )
         context.metadata["retrieved_memories"] = memories
+        self._record_memory_retrieval(
+            context, "debugger", list(memory_types or ()), memories, started,
+        )
+
+    def _record_memory_retrieval(self, context, role, types, memories, started):
+        self._record(context, EventType.MEMORY_RETRIEVED, {
+            "role": role, "mode": self.memory_mode, "types": types,
+            "hits": len(memories), "memory_ids": [item["memory_id"] for item in memories],
+            "duration_ms": round((perf_counter() - started) * 1000),
+        })
 
     @staticmethod
     def _error_signature(context: RTLTaskContext, feedback: dict) -> str:
@@ -715,6 +796,11 @@ class WorkflowOperations:
                 "candidate_id": parent.candidate_id,
                 "attempt_number": context.budget.repair_attempts,
             }
+            unchanged = context.metadata.setdefault("unchanged_repairs_by_hash", {})
+            unchanged[parent.code_hash] = unchanged.get(parent.code_hash, 0) + 1
+            if unchanged[parent.code_hash] >= 2:
+                return self._fail(context, "REPAIR_NO_PROGRESS",
+                                  "Two repair attempts returned unchanged RTL for this candidate")
             return OperationResult(Outcome.REJECTED)
         if repaired.parent_id != parent.candidate_id:
             raise ValueError("repair candidate must reference its parent candidate")
@@ -750,6 +836,23 @@ class WorkflowOperations:
     def _budget_exhausted(self, context: RTLTaskContext, reason: str) -> OperationResult:
         self._record(context, EventType.BUDGET_EXHAUSTED, {"reason": reason})
         return self._fail(context, "BUDGET_EXHAUSTED", reason)
+
+    def enforce_autonomous_benchmark(
+        self, context: RTLTaskContext, result: OperationResult,
+    ) -> OperationResult:
+        if result.outcome is not Outcome.WAIT or not context.metadata.get("autonomous_benchmark"):
+            return result
+        reason = context.metadata.pop("pause_reason", None)
+        message = context.metadata.pop("clarification_question", None)
+        questions = context.metadata.pop("pending_clarifications", [])
+        category = {
+            "contract_clarification": "UNRESOLVED_CONTRACT",
+            "synthesis_constraints": context.failure_category or "SYNTHESIS_CONSTRAINT_ERROR",
+        }.get(reason, "AUTONOMOUS_TASK_BLOCKED")
+        context.metadata["autonomous_blocker"] = {
+            "reason": reason, "message": message, "questions": questions,
+        }
+        return self._fail(context, category, message or reason or "Benchmark could not continue")
 
     def _fail(self, context: RTLTaskContext, category: str, reason: str) -> OperationResult:
         context.failure_category = category

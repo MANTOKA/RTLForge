@@ -295,3 +295,16 @@ def _reference(tmp_path: Path) -> Path:
     reference = tmp_path / "benchmark" / "counter_ref.sv"
     reference.write_text("module RefModule; endmodule\n", encoding="utf-8")
     return reference
+def test_ribm_first_output_mismatch_is_extracted_without_transcript():
+    from rtlforge.services.verification import _debugger_feedback
+
+    result = _debugger_feedback({
+        "category": "ASSERTION_FAILURE",
+        "stdout": "FATAL: /hidden/provided_tb.sv:35: "
+                  "output mismatch case 1 output 0 got 000 expected 3ff\n"
+                  "private transcript\n",
+    }, "FUNCTIONAL_MISMATCH")
+    assert result["first_frame_mismatch"] == {
+        "case_index": 1, "output_position": 0, "got": "000", "expected": "3ff",
+    }
+    assert "/hidden" not in str(result) and "private transcript" not in str(result)

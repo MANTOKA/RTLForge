@@ -9,8 +9,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
+
+from rtlforge.static_quality import assess_diagnostics, load_score_config
+from rtlforge.static_quality import score_diagnostics as score_diagnostics
 
 IVERILOG_RE = re.compile(
     r"^(?P<file>[^:]+):(?P<line>\d+):\s*"
@@ -47,15 +51,6 @@ YOSYS_METRICS = {
     "wire_bits": re.compile(r"Number of wire bits:\s+(\d+)"),
     "cell_count": re.compile(r"Number of cells:\s+(\d+)"),
 }
-DEFAULT_SCORE_CONFIG = {
-    "config_version": "score-v1-fallback",
-    "initial_score": 100,
-    "threshold": 75,
-    "default_warning_penalty": 2,
-    "default_error_penalty": 25,
-    "penalties": {},
-}
-
 VERILATOR_UNSUPPORTED_CODES = {"BLKLOOPINIT"}
 
 
@@ -107,65 +102,6 @@ def parse_error(tool: str, stderr: str) -> list[dict[str, Any]]:
     if tool == "verilator":
         return parse_verilator(stderr)
     return []
-
-
-def load_score_config() -> dict[str, Any]:
-    """Load a versioned quality configuration without adding runtime dependencies."""
-    configured = os.environ.get("RTLFORGE_SCORE_CONFIG")
-    candidates = [Path(configured)] if configured else []
-    candidates.extend(
-        [
-            Path(__file__).with_name("static_score_v1.json"),
-            Path(__file__).parent / "config" / "static_score_v1.json",
-        ]
-    )
-    for path in candidates:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("penalties"), dict):
-            return payload
-    return dict(DEFAULT_SCORE_CONFIG)
-
-
-def score_diagnostics(
-    diagnostics: list[dict[str, Any]], config: dict[str, Any]
-) -> tuple[int, list[dict[str, Any]]]:
-    """Produce an explainable, deterministic deduction list from Verilator diagnostics."""
-    configured_penalties = {
-        str(key).upper(): int(value) for key, value in config.get("penalties", {}).items()
-    }
-    deductions = []
-    total_penalty = 0
-    for diagnostic in diagnostics:
-        rule = str(diagnostic.get("type", "UNKNOWN")).upper()
-        penalty = configured_penalties.get(rule)
-        if penalty is None:
-            matching_prefixes = [key for key in configured_penalties if rule.startswith(key)]
-            if matching_prefixes:
-                penalty = configured_penalties[max(matching_prefixes, key=len)]
-        if penalty is None:
-            severity_key = (
-                "default_error_penalty"
-                if diagnostic.get("severity") == "ERROR"
-                else "default_warning_penalty"
-            )
-            penalty = int(config.get(severity_key, 0))
-        total_penalty += penalty
-        deductions.append(
-            {
-                "rule": rule,
-                "penalty": penalty,
-                "evidence": {
-                    "file": diagnostic.get("file"),
-                    "line": diagnostic.get("line"),
-                    "message": diagnostic.get("message", ""),
-                },
-            }
-        )
-    initial_score = int(config.get("initial_score", 100))
-    return max(0, initial_score - total_penalty), deductions
 
 
 def _timeout(name: str, default: int) -> int:
@@ -242,8 +178,12 @@ def _result(
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     command_result = command_result or {}
+    metrics = dict(metrics or {})
+    if "simulation_progress" in command_result:
+        metrics["simulation_progress"] = command_result["simulation_progress"]
     action_by_stage = {
         "COMPILE": "compile",
+        "INTERFACE": "interface",
         "LINT": "lint",
         "SIMULATION": "simulate",
         "QUALITY": "eval_quality",
@@ -350,11 +290,41 @@ def compile_verilog(files: list[str]) -> dict[str, Any]:
 
 
 def lint_verilog(files: list[str]) -> dict[str, Any]:
-    result = run_command(
-        ["verilator", "--lint-only", "-Wall", "--Wno-fatal", *files],
-        timeout_seconds=_timeout("lint", 30),
-    )
-    return _classify_command_failure("LINT", result, "verilator", "LINT_ERROR")
+    result = eval_quality(files)
+    result.update(action="lint", stage="LINT")
+    if result["category"] == "QUALITY_ERROR":
+        result["category"] = "LINT_ERROR"
+    return result
+
+
+def elaborate_interface(files: list[str]) -> dict[str, Any]:
+    top = os.environ.get("RTLFORGE_ELABORATION_TOP", "")
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", top) is None:
+        return _result("INTERFACE", "FAIL", "SYSTEM_ERROR")
+    with _workspace() as workspace:
+        compiled = Path(workspace) / "interface.vvp"
+        result = run_command(["iverilog", "-g2012", "-s", top, "-o", str(compiled), *files],
+                             timeout_seconds=_timeout("compile", 30))
+        payload = _classify_command_failure("INTERFACE", result, "iverilog", "SYNTAX_ERROR")
+        if payload["status"] != "PASS":
+            return payload
+        ports = {}
+        top_scope = False
+        with compiled.open(encoding="utf-8") as stream:
+            for line in stream:
+                if re.match(r"^\S+ \.scope ", line):
+                    if top_scope:
+                        break
+                    top_scope = f'.scope module, "{top}" "{top}"' in line
+                if top_scope and (port := re.fullmatch(
+                    r'\s*\.port_info \d+ /(INPUT|OUTPUT|INOUT) (\d+) "([^"]+)";\s*', line
+                )):
+                    direction, width, name = port.groups()
+                    ports[name] = {"direction": direction.lower(), "width": int(width)}
+        if not ports:
+            return _result("INTERFACE", "FAIL", "TOOL_INCOMPATIBILITY")
+        payload["metrics"]["ports"] = ports
+        return payload
 
 
 def simulate(files: list[str]) -> dict[str, Any]:
@@ -370,10 +340,28 @@ def simulate(files: list[str]) -> dict[str, Any]:
         if classified["status"] == "FAIL":
             return classified
 
-        simulation_result = run_command(
-            ["vvp", output],
-            timeout_seconds=_timeout("simulate", 60),
-        )
+        import runpy
+
+        progress_path = Path("/opt/rtlforge/rtlforge/services/simulation_progress.py")
+        if not progress_path.is_file():
+            progress_path = Path(__file__).parent / "rtlforge/services/simulation_progress.py"
+        plugin = progress_path.with_name("eda_progress.vpi")
+        if plugin.is_file():
+            # Keep the standalone sandbox wrapper independent of host package dependencies.
+            run_simulation = runpy.run_path(str(progress_path))["run_simulation"]
+            simulation_result = run_simulation(
+                output, timeout_seconds=_timeout("simulate", 60),
+                testbench=Path(files[0]).read_text(encoding="utf-8-sig"),
+                expected_module=os.environ.get("RTLFORGE_SIM_DUT_MODULE"),
+            )
+        else:
+            simulation_result = run_command(
+                ["vvp", output], timeout_seconds=_timeout("simulate", 60),
+            )
+            simulation_result["simulation_progress"] = {
+                "diagnosis": "PROBE_UNAVAILABLE", "samples": [],
+                "notes": ["Rebuild the EDA image to install the read-only progress probe."],
+            }
     classified = _classify_command_failure(
         "SIMULATION", simulation_result, "vvp", "SIMULATION_ERROR"
     )
@@ -399,6 +387,42 @@ def simulate(files: list[str]) -> dict[str, Any]:
     return classified
 
 
+def _yosys_latch_diagnostics(files: list[str]) -> tuple[list[dict], dict]:
+    """Older Verilator releases lack LATCH; inspect lowered Yosys cells instead."""
+    with _workspace() as workspace:
+        netlist = Path(workspace) / "latches.json"
+        script = Path(workspace) / "latches.ys"
+        script.write_text(
+            _yosys_read_command(files, workspace)
+            + "\nhierarchy -auto-top\nproc\nwrite_json " + _yosys_quote(str(netlist)) + "\n",
+            encoding="utf-8",
+        )
+        result = run_command(["yosys", "-Q", "-T", "-s", str(script)],
+                             timeout_seconds=_timeout("lint", 30))
+        evidence = {"method": "yosys_proc",
+                    "frontend": os.environ.get("RTLFORGE_YOSYS_FRONTEND", "verilog"), **result}
+        if result["returncode"] != 0 or not netlist.is_file():
+            return [], {"status": "UNAVAILABLE", **evidence}
+        design = json.loads(netlist.read_text(encoding="utf-8"))
+    diagnostics = []
+    for module_name, module in design.get("modules", {}).items():
+        for name, cell in module.get("cells", {}).items():
+            cell_type = cell.get("type", "").lower()
+            if not cell_type.startswith(("$dlatch", "$adlatch", "$_dlatch")):
+                continue
+            origin = cell.get("attributes", {}).get("src") or module.get("attributes", {}).get(
+                "src", ""
+            )
+            source = re.match(r"^(.*):(\d+)(?:[.:]|$)", origin)
+            diagnostics.append({
+                "tool": "yosys", "severity": "WARNING", "type": "LATCH",
+                "file": source.group(1) if source else None,
+                "line": int(source.group(2)) if source else None,
+                "message": f"Latch inferred by Yosys proc: {module_name}.{name}",
+            })
+    return diagnostics, {"status": "PASS", "detected_latches": len(diagnostics), **evidence}
+
+
 def eval_quality(files: list[str]) -> dict[str, Any]:
     result = run_command(
         ["verilator", "--lint-only", "-Wall", "--Wno-fatal", *files],
@@ -408,26 +432,34 @@ def eval_quality(files: list[str]) -> dict[str, Any]:
         return _classify_command_failure("QUALITY", result, "verilator", "QUALITY_ERROR")
 
     diagnostics = parse_verilator(result["stderr"])
+    verilator_diagnostics = diagnostics.copy()
+    capability = run_command(["verilator", "-Wwarn-LATCH", "--version"], timeout_seconds=5)
+    latch_check = {"status": "PASS", "method": "verilator", "tool_version": capability["stdout"]}
+    if capability["returncode"] != 0:
+        latch_diagnostics, latch_check = _yosys_latch_diagnostics(files)
+        diagnostics.extend(latch_diagnostics)
     config = load_score_config()
     error_count = sum(item["severity"] == "ERROR" for item in diagnostics)
     warning_count = sum(item["severity"] == "WARNING" for item in diagnostics)
-    score, deductions = score_diagnostics(diagnostics, config)
+    assessment = assess_diagnostics(diagnostics, config, top_file=files[0],
+                                    dependency_files=files[1:])
     metrics = {
-        "score": score,
-        "threshold": int(config.get("threshold", 75)),
-        "config_version": str(config.get("config_version", "unknown")),
+        **assessment,
         "error_count": error_count,
         "warning_count": warning_count,
-        "deductions": deductions,
+        "latch_check": latch_check,
+        "incomplete_checks": ["latch_structure"] if latch_check["status"] != "PASS" else [],
+        "static_analysis": "lint-and-quality-v1",
+        "input_hashes": [sha256(Path(path).read_bytes()).hexdigest() for path in files],
     }
     if result["returncode"] != 0 or error_count:
         category = (
             "TOOL_INCOMPATIBILITY"
-            if diagnostics
+            if verilator_diagnostics
             and all(
                 item.get("type") in VERILATOR_UNSUPPORTED_CODES
                 or "unsupported" in str(item.get("message", "")).lower()
-                for item in diagnostics
+                for item in verilator_diagnostics
             )
             else "QUALITY_ERROR"
         )
@@ -455,33 +487,66 @@ def _yosys_quote(path: str) -> str:
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _yosys_read_command(files: list[str], workspace: str | Path | None = None) -> str:
+    frontend = os.environ.get("RTLFORGE_YOSYS_FRONTEND", "verilog")
+    commands = {"verilog": "read_verilog -sv", "slang": "read_slang"}
+    if frontend not in commands:
+        raise ValueError("RTLFORGE_YOSYS_FRONTEND must be verilog or slang")
+    if frontend == "slang":
+        if workspace is None:
+            raise ValueError("Slang requires a temporary workspace for its file list")
+        # Slang receives literal Yosys argument tokens; its file-list reader handles quoting.
+        response = Path(workspace) / "inputs.f"
+        response.write_text("\n".join(_yosys_quote(path) for path in files) + "\n",
+                            encoding="utf-8")
+        return f"read_slang -f {response.as_posix()}"
+    return commands[frontend] + " " + " ".join(_yosys_quote(path) for path in files)
+
+
 def benchmark(files: list[str]) -> dict[str, Any]:
+    version = run_command(["yosys", "-V"], timeout_seconds=5)
+    match = re.search(r"Yosys (\d+)\.(\d+)", version["stdout"])
+    structured = bool(match and tuple(map(int, match.groups())) >= (0, 70))
     with _workspace() as workspace:
         script_path = Path(workspace) / "benchmark.ys"
-        inputs = " ".join(_yosys_quote(path) for path in files)
+        statistics_path = Path(workspace) / "statistics.json"
         script_path.write_text(
-            f"read_verilog -sv {inputs}\n"
+            _yosys_read_command(files, workspace) + "\n"
             "hierarchy -auto-top\n"
             "proc\n"
             "opt\n"
-            "stat\n",
+            + (f"tee -o {_yosys_quote(str(statistics_path))} stat -json\n"
+               if structured else "stat\n"),
             encoding="utf-8",
         )
         result = run_command(
             ["yosys", "-s", str(script_path)],
             timeout_seconds=_timeout("benchmark", 120),
         )
+        statistics = (json.loads(statistics_path.read_text(encoding="utf-8"))
+                      if structured and result["returncode"] == 0 else None)
 
     if result["timed_out"] or result["system_error"] or result["returncode"] != 0:
         return _classify_command_failure(
             "BENCHMARK", result, "yosys", "SYNTHESIS_ERROR"
         )
 
-    metrics = {
-        name: int(match.group(1)) if (match := pattern.search(result["stdout"])) else None
-        for name, pattern in YOSYS_METRICS.items()
-    }
+    if statistics is not None:
+        design = statistics["design"]
+        metrics = {name: design[key] for name, key in (
+            ("wire_count", "num_wires"), ("wire_bits", "num_wire_bits"),
+            ("cell_count", "num_cells"),
+        )}
+        metrics["metric_scope"] = "design"
+    else:
+        metrics = {
+            name: int(match.group(1)) if (match := pattern.search(result["stdout"])) else None
+            for name, pattern in YOSYS_METRICS.items()
+        }
+        metrics["metric_scope"] = "first_reported_module"
     metrics["scope"] = "structural_only_no_sta"
+    metrics["frontend"] = os.environ.get("RTLFORGE_YOSYS_FRONTEND", "verilog")
+    metrics["tool_version"] = version["stdout"].strip()
     return _result(
         "BENCHMARK", "PASS", "OK", result, tool="yosys", metrics=metrics
     )
@@ -494,6 +559,7 @@ def dispatch(mode: str, files: list[str]) -> dict[str, Any]:
 
     actions = {
         "compile": compile_verilog,
+        "interface": elaborate_interface,
         "lint": lint_verilog,
         "simulate": simulate,
         "eval_quality": eval_quality,
@@ -516,7 +582,7 @@ def main() -> None:
             {
                 "stderr": (
                     "Usage: tool_wrapper.py "
-                    "[compile|lint|simulate|eval_quality|benchmark] file.v"
+                    "[compile|interface|lint|simulate|eval_quality|benchmark] file.v"
                 )
             },
         )

@@ -40,3 +40,11 @@ def test_scoring_metrics_reports_functionally_correct_threshold_rejection() -> N
 def test_scoring_metrics_requires_observations() -> None:
     with pytest.raises(ValueError, match="at least one"):
         summarize_scoring([])
+
+
+def test_v2_false_rejection_uses_admission_instead_of_advisory_score() -> None:
+    metrics = summarize_scoring([
+        ScoredCandidateObservation("low", "cand_01", 60, True, 1, static_accepted=True),
+        ScoredCandidateObservation("high", "cand_01", 90, True, 1, static_accepted=False),
+    ])
+    assert metrics.false_rejection_rate == 0.5

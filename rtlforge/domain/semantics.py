@@ -12,15 +12,45 @@ def integer(value: object, name: str, minimum: int | None = None) -> None:
 
 
 @dataclass(slots=True)
+class ClockDomain:
+    clock: str
+    edge: str | None
+    reset: str | None = None
+    reset_polarity: str | None = None
+    reset_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.clock, str) or not self.clock.isidentifier():
+            raise ValueError("clock domain must name a clock input")
+        if self.edge not in {None, "posedge", "negedge", "both"}:
+            raise ValueError("invalid clock domain edge")
+        if self.reset_polarity not in {None, "active_high", "active_low"}:
+            raise ValueError("invalid clock domain reset polarity")
+        if self.reset is not None and (not isinstance(self.reset, str) or not self.reset.isidentifier()):
+            raise ValueError("clock domain reset must name a reset input")
+        if self.reset_kind not in {None, "synchronous", "asynchronous"}:
+            raise ValueError("invalid clock domain reset kind")
+        if self.reset is None and (self.reset_polarity is not None or self.reset_kind is not None):
+            raise ValueError("clock domain reset semantics require a reset port")
+
+
+@dataclass(slots=True)
 class SignalTiming:
     signal: str
     reference: str
-    min_cycles: int
+    min_cycles: int | None
     max_cycles: int | None
+    clock: str | None = None
 
     def __post_init__(self) -> None:
-        if self.reference not in {"clock_edge", "input_change", "handshake"}:
+        if self.reference not in {"clock_edge", "input_change", "handshake", "simulation_time"}:
             raise ValueError("unknown timing reference")
+        if self.reference == "simulation_time":
+            if any(value is not None for value in (self.min_cycles, self.max_cycles, self.clock)):
+                raise ValueError("simulation_time uses no input clock or cycle bounds")
+            return
+        if self.clock is not None and self.reference != "clock_edge":
+            raise ValueError("timing clock requires clock_edge")
         integer(self.min_cycles, "min_cycles", 0)
         if self.max_cycles is not None:
             integer(self.max_cycles, "max_cycles", self.min_cycles)

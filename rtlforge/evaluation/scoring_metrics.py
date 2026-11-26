@@ -12,6 +12,7 @@ class ScoredCandidateObservation:
     functional_pass: bool
     generation_order: int
     threshold: float = 75.0
+    static_accepted: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +56,10 @@ def summarize_scoring(observations: list[ScoredCandidateObservation]) -> Scoring
 
     functional_candidates = [item for item in observations if item.functional_pass]
     false_rejections = sum(
-        item.functional_pass and item.static_score < item.threshold for item in observations
+        item.functional_pass and (
+            not item.static_accepted if item.static_accepted is not None
+            else item.static_score < item.threshold
+        ) for item in observations
     )
     task_count = len(tasks)
     return ScoringMetrics(

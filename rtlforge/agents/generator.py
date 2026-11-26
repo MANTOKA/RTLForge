@@ -128,13 +128,24 @@ class RealGenerator:
                 "the others are transitive dependencies. "
                 "Use exact interfaces and cycle contracts; never "
                 "redefine or modify those dependencies. They are supplied separately to EDA."
-                + " Structured clock/reset, signal_timing, handshakes and parameters in spec_ir "
+                + " Structured clock/reset, clock_domains, signal_timing, handshakes and parameters in spec_ir "
                 "are binding; never override them with assumptions. Zero-cycle output timing "
                 "means the same sampled edge after NBA settling, not an extra register cycle."
+                + " For clock_edge=both, implement rising and falling capture with synthesizable "
+                "structure and separate state ownership. Do not use a single always block "
+                "sensitive to both edges of the same clock or multiple drivers. Timing cycles "
+                "count successive selected capture events; with both, each edge is one event. "
+                "Zero latency is the same capture event after settling."
                 + (
                     " For strict_sv, use synthesizable SystemVerilog always_ff/always_comb, "
                     "never use initial blocks in DUT, and avoid inferred latches."
-                    if context.spec_ir.coding_style_constraint == "strict_sv" else ""
+                    if context.spec_ir.coding_style_constraint == "strict_sv"
+                    and not context.spec_ir.simulation_only else ""
+                ) + (
+                    " This is a simulation-only model. Implement its explicit initialization and "
+                    "simulation-time periodic behavior. Do not add a timescale unless the requirement "
+                    "specifies time units; preserve period in simulator time units otherwise."
+                    if context.spec_ir.simulation_only else ""
                 )
             ),
             input_text=prompt,

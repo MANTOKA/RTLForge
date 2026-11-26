@@ -21,7 +21,7 @@ from rtlforge.services.vivado_mcp import VivadoMCPRunner
 
 def synthesize_existing(source, candidate_id, constraints, server, vivado, *, output,
                         testbench=None, image="rtlforge-sandbox:latest", docker_bin=None,
-                        eda_timeout=120, vivado_timeout=1800):
+                        eda_timeout=120, vivado_timeout=1800, simulation_timeout=60, emit=None):
     source_path, previous = read_source(Path(source))
     old = previous.candidate(candidate_id or previous.selected_candidate_id)
     rtl = Path(old.artifact_path).read_bytes()
@@ -29,6 +29,10 @@ def synthesize_existing(source, candidate_id, constraints, server, vivado, *, ou
         raise ValueError("Historical RTL hash mismatch")
     if previous.spec_ir is None or previous.spec_ir.missing_semantics():
         raise ValueError("A confirmed SpecIR is required")
+    if previous.spec_ir.simulation_only:
+        raise ValueError("The contract describes a simulation-only model")
+    if len(previous.spec_ir.clock_domains) > 1 and constraints.require_timing and not constraints.xdc_path:
+        raise ValueError("Multi-clock timing acceptance requires an explicit XDC")
     tb = Path(testbench) if testbench else source_path.parent.parent / "provided_tb.sv"
     if not tb.is_file():
         raise ValueError("Provide an independent TB for this synthesis acceptance run")
@@ -55,9 +59,10 @@ def synthesize_existing(source, candidate_id, constraints, server, vivado, *, ou
     snapshot_tb = output / "provided_tb.sv"
     snapshot_tb.write_bytes(tb.read_bytes())
     runner = DockerEDARunner(output, image=image, readonly_roots=(output,),
-                             docker_bin=docker_bin, timeout_seconds=eda_timeout)
+                             docker_bin=docker_bin, timeout_seconds=eda_timeout,
+                             simulation_timeout_seconds=simulation_timeout)
     static = StaticCandidateEvaluator(runner, output).evaluate(context)
-    static_passed = static.accepted and static.scores.get(old.candidate_id, 0) >= 75
+    static_passed = static.accepted
     summary = {"source": str(source_path), "rtl_sha256": old.code_hash,
                "static_passed": static_passed, "repair_loop_executed": False}
     context.current_stage = TaskStage.FAILED
@@ -76,7 +81,8 @@ def synthesize_existing(source, candidate_id, constraints, server, vivado, *, ou
             context.synthesis_constraints.clock_port = (
                 context.synthesis_constraints.clock_port or context.spec_ir.clock
             )
-            result = VivadoMCPRunner(server, vivado, output, timeout=vivado_timeout).synthesize(
+            result = VivadoMCPRunner(server, vivado, output, timeout=vivado_timeout,
+                                     emit=emit).synthesize(
                 context, context.candidate(),
             )
             context.candidate().metadata["synthesis_result"] = result.to_dict()

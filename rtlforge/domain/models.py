@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from rtlforge.domain.enums import EventType, PortDirection, TaskStage
-from rtlforge.domain.semantics import HandshakeSpec, ParameterConstraint, SignalTiming
+from rtlforge.domain.semantics import ClockDomain, HandshakeSpec, ParameterConstraint, SignalTiming
 from rtlforge.domain.synthesis import SynthesisConstraints
 
 DOMAIN_SCHEMA_VERSION = 1
@@ -55,6 +55,8 @@ class SpecIR:
     handshakes: list[HandshakeSpec] = field(default_factory=list)
     parameters: list[ParameterConstraint] = field(default_factory=list)
     clarification_questions: list[str] = field(default_factory=list)
+    clock_domains: list[ClockDomain] = field(default_factory=list)
+    simulation_only: bool = False
 
     def __post_init__(self) -> None:
         if not self.module_name.isidentifier():
@@ -68,14 +70,28 @@ class SpecIR:
             raise ValueError("contract version must be a positive integer")
         if type(self.schema_version) is not int or self.schema_version not in {1, 2}:
             raise ValueError("unsupported SpecIR schema_version")
-        if self.clock_edge not in {None, "posedge", "negedge"}:
-            raise ValueError("clock_edge must be posedge, negedge, or null")
+        if self.clock_edge not in {None, "posedge", "negedge", "both"}:
+            raise ValueError("clock_edge must be posedge, negedge, both, or null")
         if self.reset_polarity not in {None, "active_high", "active_low"}:
             raise ValueError("unknown reset_polarity")
         if self.reset_kind not in {None, "synchronous", "asynchronous"}:
             raise ValueError("unknown reset_kind")
         port_by_name = {port.name: port for port in self.ports}
-        for role, name in (("clock", self.clock), ("reset", self.reset)):
+        clocks = {domain.clock for domain in self.clock_domains}
+        if len(clocks) != len(self.clock_domains):
+            raise ValueError("clock domains must have unique clock ports")
+        if self.clock_domains and any(value is not None for value in (
+            self.clock, self.reset, self.clock_edge, self.reset_polarity, self.reset_kind,
+        )):
+            raise ValueError("use clock_domains or single-clock fields, not both")
+        controls = [("clock", self.clock), ("reset", self.reset)]
+        for domain in self.clock_domains:
+            controls.extend((("domain clock", domain.clock), ("domain reset", domain.reset)))
+            if domain.reset in clocks:
+                raise ValueError("clock domain reset must be distinct from clock ports")
+        if type(self.simulation_only) is not bool:
+            raise ValueError("simulation_only must be boolean")
+        for role, name in controls:
             if name is not None and (
                 name not in port_by_name
                 or port_by_name[name].direction is not PortDirection.INPUT
@@ -96,7 +112,19 @@ class SpecIR:
         for timing in self.signal_timing:
             if timing.signal not in port_by_name:
                 raise ValueError("timing must reference a declared port")
-            if timing.reference in {"clock_edge", "handshake"} and self.clock is None:
+            if timing.reference == "simulation_time" and (
+                not self.simulation_only or port_by_name[timing.signal].direction is not PortDirection.OUTPUT
+            ):
+                raise ValueError("simulation_time requires a simulation-only output")
+            if timing.reference == "clock_edge" and self.clock_domains:
+                if timing.clock not in clocks:
+                    raise ValueError(f"signal_timing.{timing.signal}: specify a declared domain clock")
+            elif timing.clock is not None and timing.clock != self.clock:
+                raise ValueError(f"signal_timing.{timing.signal}: timing clock does not match contract")
+            if self.clock is None and (
+                timing.reference == "handshake"
+                or (timing.reference == "clock_edge" and not self.clock_domains)
+            ):
                 raise ValueError("clocked timing requires a clock")
             if timing.reference == "handshake" and not any(
                 timing.signal in handshake.data_signals
@@ -143,14 +171,24 @@ class SpecIR:
             questions.append({"field": field, "question": question})
 
         if self.clock and self.clock_edge is None:
-            ask("clock_edge", f"时钟 {self.clock} 在上升沿还是下降沿采样？")
+            ask("clock_edge", f"时钟 {self.clock} 在上升沿、下降沿还是双边沿采样？")
         if self.reset and self.reset_polarity is None:
             ask("reset_polarity", f"复位 {self.reset} 是高有效还是低有效？")
         if self.reset and self.reset_kind is None:
             ask("reset_kind", f"复位 {self.reset} 是同步复位还是异步复位？")
+        controls = {self.clock, self.reset}
+        for domain in self.clock_domains:
+            controls.update((domain.clock, domain.reset))
+            prefix = f"clock_domains.{domain.clock}"
+            if domain.edge is None:
+                ask(prefix + ".edge", f"时钟 {domain.clock} 在哪个边沿采样？")
+            if domain.reset and domain.reset_polarity is None:
+                ask(prefix + ".reset_polarity", f"复位 {domain.reset} 的有效极性是什么？")
+            if domain.reset and domain.reset_kind is None:
+                ask(prefix + ".reset_kind", f"复位 {domain.reset} 是同步还是异步？")
         timed = {timing.signal for timing in self.signal_timing}
         for port in self.ports:
-            if port.name not in {self.clock, self.reset} and port.name not in timed:
+            if port.name not in controls and port.name not in timed:
                 ask(
                     f"signal_timing.{port.name}",
                     f"端口 {port.name} 的采样/输出时序是什么？请指定参考事件和最小/最大周期延迟。",
@@ -197,6 +235,8 @@ class SpecIR:
             handshakes=[HandshakeSpec(**item) for item in data.get("handshakes", [])],
             parameters=[ParameterConstraint(**item) for item in data.get("parameters", [])],
             clarification_questions=list(data.get("clarification_questions", [])),
+            clock_domains=[ClockDomain(**item) for item in data.get("clock_domains", [])],
+            simulation_only=data.get("simulation_only", False),
         )
 
 

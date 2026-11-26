@@ -77,8 +77,13 @@ class RealTestbenchGenerator:
             "objectives for the RTL Coder; it must not contain testbench code or vectors. "
             "Return JSON only. This testbench is advisory, never an authoritative oracle."
             " Structured clock/reset, signal_timing, handshakes and parameters are binding. "
+            " Drive each declared clock domain and its resets separately; use each signal's "
+            "own clock for cycle checks. Check simulation_time outputs using time, not cycles. "
             "Drive inputs before the specified sampling edge; observe zero-cycle outputs "
             "after NBA settling on that edge. Never add a cycle or choose a reset default."
+            " For clock_edge=both, check capture after both rising and falling edges, drive "
+            "data between edges, and check that outputs hold between capture events. Positive "
+            "latency counts subsequent selected capture events, not full clock periods."
             + rs_bm_guidance
         )
         schema = {

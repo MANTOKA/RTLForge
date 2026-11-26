@@ -7,6 +7,7 @@ import os
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_PATH = ROOT / "work" / "console_settings.json"
@@ -20,6 +21,7 @@ class Settings:
     env_file: str = ".env"
     docker_image: str = "rtlforge-sandbox:latest"
     max_output_tokens: int | None = None
+    output_limit_override: int | None = None
     synthesis: dict | None = None
     vivado_mcp_server: str = ""
     vivado_path: str = ""
@@ -36,18 +38,25 @@ class Settings:
     amd_doc_timeout_seconds: int = 45
     amd_doc_top_k: int = 5
     amd_doc_alpha: float = 0.8
+    output_dir: str = "runs/console"
+    simulation_timeout_seconds: int = 60
 
 
 def file_path(value: str) -> Path:
     return Path(value.strip().strip('"').strip("'")).expanduser().resolve()
 
 
-def read_requirement() -> str:
+def output_directory(settings: Settings) -> Path:
+    path = Path(settings.output_dir).expanduser()
+    return (path if path.is_absolute() else ROOT / path).resolve()
+
+
+def read_requirement(*, with_source=False):
     print("\n请输入 RTL 需求：可粘贴 txt 路径；文本可多行，单独输入 /run 开始。")
     print("输入 /back 返回菜单。")
     first = input("> ").strip()
     if first == "/back":
-        return ""
+        return ("", None) if with_source else ""
     candidate = file_path(first) if first else None
     if candidate is not None and candidate.is_file():
         if candidate.suffix.lower() != ".txt":
@@ -60,12 +69,13 @@ def read_requirement() -> str:
         lines = [first]
         while (line := input("... ")).strip() != "/run":
             if line.strip() == "/back":
-                return ""
+                return ("", None) if with_source else ""
             lines.append(line)
         text = "\n".join(lines).strip()
     if not text:
         raise ValueError("RTL 需求不能为空")
-    return text
+    source = candidate if candidate is not None and candidate.is_file() else None
+    return (text, source) if with_source else text
 
 
 def load_settings() -> Settings:
@@ -75,12 +85,14 @@ def load_settings() -> Settings:
 
 
 def save_json(path: Path, value: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    from rtlforge.console_reporting import write_json_if_changed
+
+    write_json_if_changed(path, value)
 
 
 def edit_settings(settings: Settings) -> None:
-    print("选中env文件的非空配置优先；菜单保存值作为后备。完整参数请直接编辑env文件。")
+    print("单次输出上限输入数值后覆盖所有角色；输入 env 恢复配置文件。")
+    print("其他参数仍按选中env的非空值优先；完整参数请直接编辑env文件。")
     profiles = sorted(path.name for path in ROOT.glob(".env*")
                       if path.is_file() and path.name != ".env.example")
     print("本机配置文件：" + ("、".join(profiles) or "尚无配置文件"))
@@ -98,19 +110,21 @@ def edit_settings(settings: Settings) -> None:
                 setattr(settings, name, value)
                 break
             print("请输入列出的值。")
-    for label, name in (("模型配置文件", "env_file"), ("Docker 镜像", "docker_image")):
+    for label, name in (("模型配置文件", "env_file"), ("Docker 镜像", "docker_image"),
+                        ("任务输出目录", "output_dir")):
         raw = input(f"{label} [{getattr(settings, name)}]：").strip()
         if raw:
             setattr(settings, name, raw.strip('"'))
     while True:
         raw = input(
             f"单次输出上限 [{settings.max_output_tokens or 'env/default=32768'}] "
-            "（Enter 保留，env 恢复配置文件）："
+            "（数值覆盖所有角色；Enter 保留，env 恢复配置文件）："
         ).strip()
         if not raw:
             break
         if raw == "env" or (raw.isdecimal() and int(raw) > 0):
             settings.max_output_tokens = None if raw == "env" else int(raw)
+            settings.output_limit_override = settings.max_output_tokens
             break
         print("请输入正整数或 env。")
     enabled = input(
@@ -120,11 +134,6 @@ def edit_settings(settings: Settings) -> None:
         settings.synthesis = None
     elif enabled == "y" or settings.synthesis is not None:
         settings.synthesis = synthesis_form(settings.synthesis or {}, optional=True)
-        for label, name in (("Ross MCP Server exe 路径", "vivado_mcp_server"),
-                            ("Vivado 可执行文件路径", "vivado_path")):
-            value = input(f"{label} [{getattr(settings, name)}]：").strip()
-            if value:
-                setattr(settings, name, str(file_path(value)))
     raw = input(f"Ross Skills/示例/文档检索 [{'Y' if settings.ross_enabled else 'N'}] (Y/N)：")
     if raw.strip().lower() in {"y", "n"}:
         settings.ross_enabled = raw.strip().lower() == "y"
@@ -149,12 +158,21 @@ def synthesis_form(previous: dict, *, optional=False) -> dict:
                        ("clock_period_ns", "时钟周期 ns"), ("xdc_path", "XDC 文件路径")):
         raw = input(f"{label} [{values.get(key) or '待定'}]：").strip()
         if raw:
-            values[key] = float(raw) if key == "clock_period_ns" else (
+            values[key] = None if raw == "-" else float(raw) if key == "clock_period_ns" else (
                 str(file_path(raw)) if key == "xdc_path" else raw
             )
     raw = input("资源上限 JSON（如 {\"lut\":1000}；Enter 保留，无则不设）：").strip()
     if raw:
         values["resource_limits"] = json.loads(raw)
+    timing = "Y" if values.get("require_timing", True) else "N"
+    raw = input(f"要求时序达标 [{timing}]（Y/N）：").strip().lower()
+    if raw not in {"", "y", "n"}:
+        raise ValueError("请输入Y或N")
+    if raw:
+        values["require_timing"] = raw == "y"
+    raw = input(f"时序范围（core/io）[{values.get('timing_scope', 'core')}]：").strip()
+    if raw:
+        values["timing_scope"] = raw
     checked = SynthesisConstraints.from_dict(values)
     if not optional and checked.missing():
         # Top is filled from the frozen SpecIR, so do not request it in this form.
@@ -165,10 +183,16 @@ def synthesis_form(previous: dict, *, optional=False) -> dict:
 
 
 def resolve_configuration(settings: Settings):
-    from rtlforge.configuration import effective_settings, read_environment
+    from rtlforge.configuration import ROLES, effective_settings, integer, read_environment
 
     environment = read_environment(file_path(settings.env_file))
-    return effective_settings(settings, environment), environment
+    if settings.output_limit_override is not None:
+        limit = str(integer(1)(str(settings.output_limit_override)))
+        environment["RTLFORGE_MAX_OUTPUT_TOKENS"] = limit
+        for role in ROLES:
+            environment[f"RTLFORGE_{role.upper()}_MAX_OUTPUT_TOKENS"] = limit
+    # A previously displayed env value is not a saved explicit override.
+    return effective_settings(replace(settings, max_output_tokens=None), environment), environment
 
 
 def confirm(settings: Settings, tb: Path | None, *, uses_model=True, continuation=False) -> bool:
@@ -184,8 +208,17 @@ def confirm(settings: Settings, tb: Path | None, *, uses_model=True, continuatio
         else:
             environment = {}
         print("\n运行配置：")
-        print("优先级：选中env文件的非空值 > 进程环境 > 窗口保存值 > 默认值。")
+        print("其他参数优先级：选中env文件的非空值 > 进程环境 > 窗口保存值 > 默认值。")
+        source = ("窗口覆盖（所有角色）" if settings.output_limit_override is not None else
+                  "env/默认（保留角色独立配置）")
+        print(f"单次输出上限来源：{source}；菜单2输入 env 可取消窗口覆盖。")
         for key, value in asdict(settings).items():
+            if key in {"vivado_mcp_server", "vivado_path", "amd_doc_search_url",
+                       "output_limit_override"}:
+                continue
+            if key == "output_dir":
+                print(f"  任务输出目录：{output_directory(settings)}")
+                continue
             if key == "max_output_tokens" and value is None:
                 value = "使用 env 配置；未配置时默认 32768"
             print(f"  {key}: {value}")
@@ -208,10 +241,19 @@ def run_requirement(
     spec: str, settings: Settings, tb: Path | None,
     continuation: tuple[Path, str] | None = None,
     modules: list[dict] | None = None,
-) -> None:
+    requirement_source: Path | None = None,
+    *,
+    run_root: Path | None = None,
+    reference: Path | None = None,
+    task_metadata: dict | None = None,
+    node_observer=None,
+    interactive: bool = True,
+    resolved_environment: dict | None = None,
+) -> Path:
     from rtlforge.agents import ArtifactRepository, RealDebugger, RealGenerator, RealPlanner
     from rtlforge.agents.testbench import RealTestbenchGenerator
     from rtlforge.configuration import public_model_settings, role_settings
+    from rtlforge.console_reporting import ConsoleReporter, print_activity
     from rtlforge.domain import Budget, TaskStage
     from rtlforge.domain.synthesis import SynthesisConstraints
     from rtlforge.memory import SQLiteMemoryStore
@@ -219,21 +261,30 @@ def run_requirement(
     from rtlforge.orchestration.storage import SQLiteTaskStore
     from rtlforge.providers import OpenAIResponsesProvider
     from rtlforge.providers.interactive import InteractiveProvider
+    from rtlforge.providers.usage import RecordingProvider
     from rtlforge.services import (
         DockerEDARunner,
         GoldenTestbenchVerificationService,
         StaticCandidateEvaluator,
     )
 
-    settings, environment = resolve_configuration(settings)
+    if resolved_environment is None:
+        settings, environment = resolve_configuration(settings)
+    else:
+        environment = resolved_environment
     if continuation is not None:
         settings = replace(settings, candidates=1)  # One imported seed, no new independent draft.
     models = role_settings(environment, output_limit=settings.max_output_tokens)
     provider_settings = models["generator"]
-    run_root = ROOT / "runs" / "console" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    run_root = run_root or (
+        output_directory(settings) / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    )
     run_root.mkdir(parents=True)
-    providers = {role: InteractiveProvider(OpenAIResponsesProvider(model), run_root, role=role)
-                 for role, model in models.items()}
+    providers = {
+        role: (InteractiveProvider(OpenAIResponsesProvider(model), run_root, role=role)
+               if interactive else RecordingProvider(OpenAIResponsesProvider(model), role=role))
+        for role, model in models.items()
+    }
     knowledge = None
     if settings.ross_enabled:
         from rtlforge.knowledge import AMDDocSearch, KnowledgeService, RossCatalog
@@ -245,6 +296,7 @@ def run_requirement(
             RossCatalog(catalog_path), evidence_root=run_root,
             max_calls_per_role=settings.ross_calls_per_role,
             max_calls_per_task=settings.ross_calls_per_task,
+            emit=print_activity,
             doc_search=(AMDDocSearch(
                 url=settings.amd_doc_search_url,
                 token=environment.get("RTLFORGE_AMD_DOC_TOKEN", ""),
@@ -252,13 +304,21 @@ def run_requirement(
                 top_k=settings.amd_doc_top_k, alpha=settings.amd_doc_alpha,
             ) if settings.amd_doc_search_enabled else None),
         )
-        print("Ross知识能力：" + json.dumps(knowledge.status(), ensure_ascii=False))
+        save_json(run_root / "knowledge_config.json", knowledge.status())
+    else:
+        print("[检索设置] Ross 调查已关闭；不执行 AMD 文档、Skills 或示例检索。")
     if tb:
         source = tb
         tb = run_root / "provided_tb.sv"
         tb.write_bytes(source.read_bytes())
+    reference_source = reference
+    if reference is not None:
+        reference = run_root / "provided_reference.sv"
+        reference.write_bytes(reference_source.read_bytes())
     save_json(run_root / "run_config.json", {
         **asdict(settings), "provided_tb_source": str(source) if tb else None,
+        "provided_reference_source": str(reference_source) if reference_source else None,
+        "requirement_source": str(requirement_source) if requirement_source else None,
         "model": provider_settings.model,
         "effective_max_output_tokens": provider_settings.max_output_tokens,
         "roles": {role: public_model_settings(model) for role, model in models.items()},
@@ -266,6 +326,8 @@ def run_requirement(
     runner = DockerEDARunner(
         run_root, image=settings.docker_image,
         docker_bin=settings.docker_bin or None, timeout_seconds=settings.eda_timeout_seconds,
+        simulation_timeout_seconds=settings.simulation_timeout_seconds,
+        emit=print_activity,
         readonly_roots=((run_root,) if tb else ()),
     )
     memory = (SQLiteMemoryStore(
@@ -283,11 +345,13 @@ def run_requirement(
         evaluator=StaticCandidateEvaluator(runner, run_root),
         verifier=(GoldenTestbenchVerificationService(
             runner, run_root, lambda _: tb, testbench_source="user_provided",
+            reference_resolver=(lambda _: reference) if reference is not None else None,
         ) if tb else None),
         generated_tb_runner=runner, has_golden_testbench=tb is not None,
         skip_generated_testbench=tb is not None, runs_root=run_root,
         store=SQLiteTaskStore(run_root / "tasks.sqlite"),
         memory_store=memory, memory_mode=settings.memory_mode,
+        node_observer=node_observer,
         synthesis_runner=(make_synthesis_runner(settings, run_root)
                           if settings.synthesis is not None else None),
     )
@@ -307,6 +371,7 @@ def run_requirement(
     else:
         context = orchestrator.create_task(
             spec, budget=budget,
+            metadata=task_metadata,
             synthesis_constraints=(SynthesisConstraints.from_dict(settings.synthesis)
                                    if settings.synthesis is not None else None),
         )
@@ -320,18 +385,24 @@ def run_requirement(
 
         attach_modules(context, task_root, modules)
     (task_root / "input.txt").write_text(spec + "\n", encoding="utf-8")
+    requirement_source = (Path(requirement_source).resolve() if requirement_source else
+                          task_root / "input.txt")
+    context.metadata["requirement_source"] = str(requirement_source)
+    config = json.loads((run_root / "run_config.json").read_text(encoding="utf-8"))
+    config["requirement_source"] = str(requirement_source)
+    save_json(run_root / "run_config.json", config)
     context.metadata["model_calls_path"] = str(task_root / "model_calls.jsonl")
     orchestrator.store.save_checkpoint(context)
     print(f"\n模型：{provider_settings.model}\n输出上限：{provider_settings.max_output_tokens}")
     print(f"任务：{context.task_id}\n证据目录：{run_root}")
-    seen_events = 0
-    seen_files: dict[Path, int] = {}
+    reporter = ConsoleReporter(task_root, requirement_source)
+    if orchestrator.operations.synthesis_runner is not None:
+        orchestrator.operations.synthesis_runner.emit = reporter.activity
     stops = ["planner", "testbench", "coder", "static_evaluator", "static_policy",
              "advisory_verifier", "verifier", "synthesizer", "router", "debug_decision",
              "debug_tool", "debugger"]
 
     def report() -> None:
-        nonlocal seen_events
         save_json(task_root / "context.json", context.to_dict())
         if context.metadata.get("planner_validation_failures"):
             save_json(task_root / "planner_validation_failures.json",
@@ -345,50 +416,57 @@ def run_requirement(
                       context.synthesis_constraints.to_dict())
         events = orchestrator.store.list_events(context.task_id)
         save_json(task_root / "events.json", [event.to_dict() for event in events])
-        for event in events[seen_events:]:
-            print(f"[{event.event_type.value}] " + json.dumps(event.payload, ensure_ascii=False))
-        seen_events = len(events)
-        for path in sorted(task_root.rglob("*")):
-            if path.is_file() and path.suffix in {".v", ".sv", ".json"}:
-                if path.name in {"context.json", "events.json"}:
-                    continue
-                stamp = path.stat().st_mtime_ns
-                if seen_files.get(path) != stamp:
-                    print(f"  输出：{path}")
-                    if path.parent.name == "tool_runs":
-                        result = json.loads(path.read_text(encoding="utf-8"))
-                        print("    " + json.dumps({
-                            key: result[key] for key in ("action", "tool", "status", "category")
-                            if key in result
-                        }, ensure_ascii=False))
-                    seen_files[path] = stamp
-        print(f"当前阶段：{context.current_stage.value}", flush=True)
+        reporter.show_static(context)
+        reporter.show_budget(context)
+        reporter.show_events(events, context)
+        reporter.show_files()
+        reporter.costs(context)
+        print(end="", flush=True)
+
+    def execute(function, *args, **kwargs):
+        before, started, result = context.current_stage.value, perf_counter(), None
+        try:
+            result = function(*args, **kwargs)
+            return result
+        finally:
+            after = result.current_stage.value if result is not None else before
+            reporter.step(before, after, perf_counter() - started, operation=function.__name__)
 
     try:
         while True:
-            print("\n正在执行下一阶段，请等待……", flush=True)
-            context = orchestrator.run_task(context.task_id, interrupt_after=stops)
+            context = execute(orchestrator.run_task, context.task_id, interrupt_after=stops)
             report()
             if context.current_stage.is_terminal:
                 break
             if context.current_stage is TaskStage.WAITING_FOR_USER:
+                if not interactive:
+                    raise RuntimeError("Non-interactive task unexpectedly requested user input")
                 if context.metadata.get("pause_reason") == "generated_tb_review":
                     print("\n生成测试通过，未经独立验证。结果与证据已保存。")
                     break
-                print(context.metadata.get("clarification_question") or "请补充需求：")
-                for question in context.metadata.get("pending_clarifications", []):
-                    print(question)
-                if context.metadata.get("pause_reason") == "synthesis_constraints":
-                    answer = json.dumps(synthesis_form(context.synthesis_constraints.to_dict()))
+                questions = context.metadata.get("pending_clarifications", [])
+                if questions:
+                    for index, question in enumerate(questions, 1):
+                        text = (question.get("question", "")
+                                if isinstance(question, dict) else question)
+                        print(f"{index}. {text}")
                 else:
-                    answer = input("请输入补充说明（/pause 保留暂停状态）：").strip()
+                    print(context.metadata.get("clarification_question") or "请补充需求：")
+                waiting = perf_counter()
+                try:
+                    if context.metadata.get("pause_reason") == "synthesis_constraints":
+                        answer = json.dumps(synthesis_form(context.synthesis_constraints.to_dict()))
+                    else:
+                        answer = input("请输入补充说明（/pause 保留暂停状态）：").strip()
+                finally:
+                    reporter.user_wait_seconds += perf_counter() - waiting
                 if answer == "/pause":
                     break
                 if not answer:
                     continue
                 # A stage breakpoint can precede LangGraph's actual human interrupt.
-                orchestrator.run_task(context.task_id)
-                context = orchestrator.resume_task(
+                execute(orchestrator.run_task, context.task_id)
+                context = execute(orchestrator.resume_task,
                     context.task_id, {"action": "answer", "message": answer},
                     interrupt_after=stops,
                 )
@@ -400,32 +478,33 @@ def run_requirement(
         elif context.metadata.get("golden_tb_pass"):
             print("\n已通过用户提供的 TB。验证范围以该 TB 为准。")
         if context.selected_candidate_id and context.candidate().metadata.get("synthesis_result"):
-            synth = context.candidate().metadata["synthesis_result"]
-            print(f"Vivado 综合验收：{synth['status']}；时序：{synth['timing_status']}；"
-                  f"资源：{synth['resources']}；WNS：{synth['wns_ns']} ns")
+            reporter.show_synthesis(context.candidate().metadata["synthesis_result"])
     finally:
-        report()
-        orchestrator.close()
+        try:
+            report()
+            reporter.costs(context, final=True)
+        finally:
+            orchestrator.close()
         print(f"\n本次证据：{task_root}")
+    return task_root
 
 
 def make_synthesis_runner(settings: Settings, run_root: Path):
+    from rtlforge.console_reporting import print_activity
     from rtlforge.services.vivado_mcp import VivadoMCPRunner
 
     if not settings.vivado_mcp_server or not settings.vivado_path:
         raise ValueError("启用综合需要在设置中提供 Ross MCP Server 和 Vivado 路径")
     return VivadoMCPRunner(file_path(settings.vivado_mcp_server),
                            file_path(settings.vivado_path), run_root,
-                           timeout=settings.vivado_timeout_seconds)
+                           timeout=settings.vivado_timeout_seconds, emit=print_activity)
 
 
 def continue_prompt(settings: Settings, *, synthesis_only=False) -> None:
     from rtlforge.continuation import read_source
 
-    recent = sorted(
-        (ROOT / "runs" / "console").glob("*/task_*/context.json"),
-        key=lambda path: path.stat().st_mtime_ns, reverse=True,
-    )[:10]
+    settings, _ = resolve_configuration(settings)
+    recent = recent_tasks(settings, 10)
     for number, path in enumerate(recent, 1):
         print(f"[{number}] {path.parent}")
     raw = input("选择任务编号，或输入任务目录/context.json/候选 RTL 路径：").strip()
@@ -458,38 +537,63 @@ def continue_prompt(settings: Settings, *, synthesis_only=False) -> None:
 
         if settings.synthesis is None:
             settings.synthesis = synthesis_form({}, optional=True)
-        for label, name in (("Ross MCP Server exe", "vivado_mcp_server"),
-                            ("Vivado 可执行文件", "vivado_path")):
-            if not getattr(settings, name):
-                setattr(settings, name, str(file_path(input(f"{label} 路径："))))
         if confirm(settings, tb, uses_model=False):
             if settings.synthesis is None:
                 raise ValueError("综合已被env关闭；请将RTLFORGE_SYNTHESIS_ENABLED设为true")
-            output = ROOT / "runs" / "synthesis" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            if not settings.vivado_mcp_server or not settings.vivado_path:
+                raise ValueError("请在env中配置RTLFORGE_VIVADO_MCP_SERVER及RTLFORGE_VIVADO_PATH")
+            output = (output_directory(settings) / "synthesis" /
+                      datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+            from rtlforge.console_reporting import ConsoleReporter
+            from rtlforge.domain import RTLTaskContext
+
+            reporter = ConsoleReporter(output / source.task_id, source_path.parent / "input.txt")
+            started = perf_counter()
             summary = synthesize_existing(
                 source_path, candidate_id, SynthesisConstraints.from_dict(settings.synthesis),
                 file_path(settings.vivado_mcp_server), file_path(settings.vivado_path),
                 output=output, testbench=tb, image=settings.docker_image,
                 docker_bin=settings.docker_bin or None,
                 eda_timeout=settings.eda_timeout_seconds,
+                simulation_timeout=settings.simulation_timeout_seconds,
                 vivado_timeout=settings.vivado_timeout_seconds,
+                emit=reporter.activity,
             )
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            task = RTLTaskContext.from_dict(json.loads(
+                (output / source.task_id / "context.json").read_text(encoding="utf-8"),
+            ))
+            reporter.step("EVALUATING", task.current_stage.value, perf_counter() - started,
+                          operation="synthesize_existing")
+            print(f"静态验收：{summary.get('static_passed')}；"
+                  f"独立测试：{summary.get('functional_passed', '未执行')}")
+            synth = summary.get("synthesis", {})
+            if synth:
+                reporter.show_synthesis(synth)
+            else:
+                print("综合结果：未执行")
+            reporter.costs(task, final=True)
             print(f"本次综合证据：{output}")
         return
     branch_settings = replace(settings, candidates=1)
     if confirm(branch_settings, tb, continuation=True):
-        run_requirement(source.raw_spec, branch_settings, tb, (source_path, candidate_id))
+        run_requirement(source.raw_spec, branch_settings, tb, (source_path, candidate_id),
+                        requirement_source=source_path.parent / "input.txt")
 
 
-def select_module() -> dict:
+def recent_tasks(settings: Settings, limit: int) -> list[Path]:
+    if file_path(settings.env_file).is_file():
+        settings, _ = resolve_configuration(settings)
+    roots = {ROOT / "runs/console", output_directory(settings),
+             output_directory(settings) / "synthesis"}
+    paths = {p for root in roots for p in root.glob("*/task_*/context.json")}
+    return sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True)[:limit]
+
+
+def select_module(settings: Settings) -> dict:
     from rtlforge.continuation import read_source
     from rtlforge.integration import load_module
 
-    recent = sorted(
-        (ROOT / "runs" / "console").glob("*/task_*/context.json"),
-        key=lambda path: path.stat().st_mtime_ns, reverse=True,
-    )[:20]
+    recent = recent_tasks(settings, 20)
     for number, path in enumerate(recent, 1):
         print(f"[{number}] {path.parent}")
     raw = input("选择已有模块任务编号，或输入任务/context.json/候选 RTL 路径：").strip()
@@ -511,7 +615,7 @@ def select_module() -> dict:
 def integration_prompt(settings: Settings) -> None:
     from rtlforge.integration import load_module_list
 
-    spec = read_requirement()
+    spec, requirement_source = read_requirement(with_source=True)
     if not spec:
         return
     raw_tb = input("请输入本次顶层的独立 TB 文件路径（必填）：").strip()
@@ -524,9 +628,9 @@ def integration_prompt(settings: Settings) -> None:
     if raw:
         modules = load_module_list(file_path(raw))
     else:
-        modules = [select_module()]
+        modules = [select_module(settings)]
         while input("继续添加模块？[Y/N，默认 N]：").strip().lower() == "y":
-            modules.append(select_module())
+            modules.append(select_module(settings))
     names = [module["module_name"] for module in modules]
     if len(names) != len(set(names)):
         raise ValueError("重复模块名：请选择互不重名的已有模块")
@@ -545,7 +649,7 @@ def integration_prompt(settings: Settings) -> None:
         print("    完整 SpecIR/TaskTree 将复制到新任务 dependencies/模块名/ 下。")
     if confirm(settings, tb):
         save_json(SETTINGS_PATH, asdict(settings))
-        run_requirement(spec, settings, tb, modules=modules)
+        run_requirement(spec, settings, tb, modules=modules, requirement_source=requirement_source)
 
 
 def main() -> None:
@@ -556,6 +660,7 @@ def main() -> None:
         print("[3] 从已有候选续跑（追加修复预算）  [0] 退出")
         print("[4] 综合已有候选（不调用 LLM）")
         print("[5] 复用已有模块生成顶层（通用集成）")
+        print("[6] 批量测试（Human v2 / RTLLM 2.1）")
         try:
             choice = input("请选择 [1]：").strip()
             if choice == "0":
@@ -572,9 +677,14 @@ def main() -> None:
             if choice == "5":
                 integration_prompt(settings)
                 continue
+            if choice == "6":
+                from rtlforge.benchmarks.console_batch import batch_prompt
+
+                batch_prompt(settings)
+                continue
             if choice not in {"", "1"}:
                 continue
-            spec = read_requirement()
+            spec, requirement_source = read_requirement(with_source=True)
             if not spec:
                 continue
             raw_tb = input("请输入 TB 文件路径（留空则由 TB Agent 生成）：").strip()
@@ -583,7 +693,7 @@ def main() -> None:
                 raise ValueError(f"找不到 TB 文件：{tb}")
             if confirm(settings, tb):
                 save_json(SETTINGS_PATH, asdict(settings))
-                run_requirement(spec, settings, tb)
+                run_requirement(spec, settings, tb, requirement_source=requirement_source)
         except (EOFError, KeyboardInterrupt):
             print("\n已退出；已产生的任务证据保留。")
             return

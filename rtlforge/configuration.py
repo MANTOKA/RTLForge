@@ -54,11 +54,13 @@ def positive_float(value):
 
 
 RUNTIME = {
+    "OUTPUT_DIR": ("output_dir", str),
     "CANDIDATES": ("candidates", integer(1, 3)),
     "MAX_REPAIRS": ("max_repairs", integer(0, 3)),
     "MEMORY_MODE": ("memory_mode", str), "MEMORY_PATH": ("memory_path", str),
     "DOCKER_IMAGE": ("docker_image", str), "DOCKER_BIN": ("docker_bin", str),
     "EDA_TIMEOUT_SECONDS": ("eda_timeout_seconds", integer(1)),
+    "SIMULATION_TIMEOUT_SECONDS": ("simulation_timeout_seconds", integer(1)),
     "VIVADO_MCP_SERVER": ("vivado_mcp_server", str), "VIVADO_PATH": ("vivado_path", str),
     "VIVADO_TIMEOUT_SECONDS": ("vivado_timeout_seconds", integer(1)),
     "ROSS_ENABLED": ("ross_enabled", boolean), "ROSS_CATALOG": ("ross_catalog", str),
@@ -85,6 +87,10 @@ def effective_settings(settings, environment: dict[str, str]):
     result = replace(settings, **updates)
     if result.memory_mode not in {"off", "read_only", "read_write"}:
         raise ValueError("RTLFORGE_MEMORY_MODE 必须是 off/read_only/read_write")
+    if (environment.get("RTLFORGE_SIMULATION_TIMEOUT_SECONDS", "").strip()
+            and result.eda_timeout_seconds <= result.simulation_timeout_seconds):
+        raise ValueError("RTLFORGE_EDA_TIMEOUT_SECONDS 需大于 RTLFORGE_SIMULATION_TIMEOUT_SECONDS，"
+                         "并为编译及诊断预留时间")
     if not math.isfinite(result.amd_doc_alpha) or not 0 <= result.amd_doc_alpha <= 1:
         raise ValueError("RTLFORGE_AMD_DOC_ALPHA 必须在0..1之间")
     enabled = environment.get("RTLFORGE_SYNTHESIS_ENABLED", "").strip()
@@ -94,7 +100,8 @@ def effective_settings(settings, environment: dict[str, str]):
             result = replace(result, synthesis=synthesis if boolean(enabled) else None)
         fields = {"PART": ("part", str), "CLOCK_PORT": ("clock_port", str),
                   "CLOCK_PERIOD_NS": ("clock_period_ns", positive_float),
-                  "XDC_PATH": ("xdc_path", str), "REQUIRE_TIMING": ("require_timing", boolean)}
+                  "XDC_PATH": ("xdc_path", str), "REQUIRE_TIMING": ("require_timing", boolean),
+                  "TIMING_SCOPE": ("timing_scope", str)}
         for suffix, (field, parser) in fields.items():
             key = "RTLFORGE_SYNTHESIS_" + suffix
             if environment.get(key, "").strip():

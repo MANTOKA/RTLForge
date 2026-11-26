@@ -16,6 +16,8 @@
 7. [路线图](07-roadmap.md)
 
 具体操作：[控制台](CONSOLE_ZH.md)、[Vivado MCP](VIVADO_MCP_ZH.md)、
+[选题批量测试](BATCH_TESTING_ZH.md)、
+[通用RTL流程与能力边界](GENERIC_RTL_WORKFLOW_ZH.md)、
 [分类Memory](TYPED_MEMORY_ZH.md)、[更名](RENAMING_ZH.md)。
 [Ross 文档 RAG / Skills / 示例](ROSS_KNOWLEDGE_ZH.md)适用于 v0.3.0 之后的本地工作版本。
 [原规格及历史深入说明](reference/README.md)保留原始设计依据；

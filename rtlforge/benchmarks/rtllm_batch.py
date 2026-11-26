@@ -36,6 +36,7 @@ from rtlforge.providers.usage import (
     usage_markdown,
 )
 from rtlforge.services import DockerEDARunner
+from rtlforge.static_quality import load_score_config
 
 
 def main() -> int:
@@ -213,7 +214,8 @@ def _initial_report(
             "candidate_count": args.candidates,
             "candidate_policy": "sequential_repair_first_v1",
             "initial_candidates": 1,
-            "regeneration_threshold": 75,
+            "static_quality_policy": load_score_config(),
+            "regeneration_trigger": "static_admission_rejected",
             "max_repairs": args.max_repairs,
             "docker_image": args.docker_image,
             "dataset_root": str(args.dataset_root.resolve()),

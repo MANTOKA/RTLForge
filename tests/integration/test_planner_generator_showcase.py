@@ -140,7 +140,9 @@ def test_showcase_handles_static_regeneration(tmp_path: Path) -> None:
         def run(self, action, candidate_path):
             result = super().run(action, candidate_path)
             if action == "eval_quality" and candidate_path.parent.name == "cand_01":
-                result["metrics"]["score"] = 74
+                result["errors"] = [{"severity": "WARNING", "type": "LATCH",
+                                     "file": str(candidate_path), "line": 3,
+                                     "message": "Latch inferred"}]
             return result
 
     runs_root = tmp_path / "runs"

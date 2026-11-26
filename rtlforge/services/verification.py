@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from rtlforge.domain import Candidate, RTLTaskContext, VerificationOutcome
-from rtlforge.services.candidate_evaluation import DockerToolError, MultiFileEDARunner
+from rtlforge.services.candidate_evaluation import (
+    DockerEDARunner,
+    DockerToolError,
+    MultiFileEDARunner,
+)
 
 _CATEGORY_MAP = {
     "SYNTAX_ERROR": "SYNTAX_ERROR",
@@ -31,6 +35,12 @@ _OUTPUT_MISMATCH_RE = re.compile(
 _TOTAL_MISMATCH_RE = re.compile(
     r"^Hint: Total mismatched samples is (\d+) out of (\d+) samples$",
     re.MULTILINE,
+)
+_FRAME_MISMATCH_RE = re.compile(
+    r"\b(?:output\s+)?mismatch\s+(?P<index_kind>frame|case)\s*[=: #]?\s*(\d+)"
+    r"\s*[,;:]?\s*(?:position|output(?:[ _]?(?:index|idx))?|index|pos)\s*[=:#]?\s*(\d+)"
+    r"(?P<details>[^\r\n]*)",
+    re.IGNORECASE,
 )
 
 
@@ -68,7 +78,10 @@ class GoldenTestbenchVerificationService:
                     inputs.append(reference)
                 inputs.append(Path(current.artifact_path))
                 inputs.extend(dependency_files(context))
-                result = self.runner.run_files("simulate", inputs)
+                runner = self.runner
+                if isinstance(runner, DockerEDARunner) and context.spec_ir is not None:
+                    runner = replace(runner, simulation_module=context.spec_ir.module_name)
+                result = runner.run_files("simulate", inputs)
             except (DockerToolError, OSError) as error:
                 attempt = {
                     "candidate_id": candidate_id,
@@ -273,7 +286,38 @@ def _debugger_feedback(result: dict[str, Any], category: str) -> dict[str, Any]:
         "errors": errors,
         "timed_out": result.get("category") == "TIMEOUT",
     }
+    progress = result.get("metrics", {}).get("simulation_progress")
+    if isinstance(progress, dict):
+        samples = progress.get("samples", [])
+        last = samples[-1] if samples else {}
+        feedback["simulation_progress"] = {
+            "diagnosis": progress.get("diagnosis"),
+            "wall_limit_seconds": progress.get("wall_limit_seconds"),
+            "simulation_time_ticks": last.get("simulation_time_ticks"),
+            "simulation_time_ns": last.get("simulation_time_ns"),
+            "frames_completed": last.get("frames_completed"), "controls": last.get("controls", {}),
+            "testbench_literal_cycle_limits": progress.get("testbench_literal_cycle_limits", []),
+            "interpretation": "Control-only observation; no advance is not proof of a delta loop.",
+        }
     stdout = str(result.get("stdout", ""))
+    if category == "FUNCTIONAL_MISMATCH":
+        for text in (stdout, str(result.get("stderr", ""))):
+            for match in _FRAME_MISMATCH_RE.finditer(text):
+                details = match["details"][:400]
+                index_kind = match["index_kind"].lower()
+                frame = {"case_index" if index_kind == "case" else "frame": int(match[2]),
+                         "output_position": int(match[3])}
+                for name, value in re.findall(
+                    r"\b(expected|exp|got|actual|root|invalid|mag)(?:\s*[:=]\s*|\s+)"
+                    r"([0-9a-fA-FxXzZ_'hHbBdDoO,+-]{1,64})(?=\s|$|[;,)])",
+                    details, re.I,
+                ):
+                    key = {"exp": "expected", "actual": "got"}.get(name.lower(), name.lower())
+                    frame[key] = value.rstrip(",")
+                feedback["first_frame_mismatch"] = frame
+                break
+            if "first_frame_mismatch" in feedback:
+                break
     if "completion timeout/protocol" in stdout.lower():
         feedback["protocol_failure"] = "completion_timeout"
         feedback["diagnostic_focus"] = (

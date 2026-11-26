@@ -5,12 +5,15 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
 
 from rtlforge.domain import EvaluationOutcome, RTLTaskContext
 from rtlforge.services.interface_check import check_rtl_interface
+from rtlforge.static_quality import assess_diagnostics, load_score_config, static_gate_rank
 
 
 class DockerToolError(RuntimeError):
@@ -34,6 +37,9 @@ class DockerEDARunner:
     docker_bin: str | None = None
     timeout_seconds: int = 120
     readonly_roots: tuple[Path, ...] = ()
+    simulation_timeout_seconds: int = 60
+    simulation_module: str | None = None
+    emit: Any = field(default=None, repr=False, compare=False)
 
     def run(self, action: str, candidate_path: Path) -> dict[str, Any]:
         host_root = self.runs_root.resolve()
@@ -46,7 +52,7 @@ class DockerEDARunner:
             ) from error
         return self.run_files(action, [resolved_candidate])
 
-    def run_files(self, action: str, input_paths: list[Path]) -> dict[str, Any]:
+    def run_files(self, action: str, input_paths: list[Path], *, top: str | None = None) -> dict[str, Any]:
         if not input_paths:
             raise DockerToolError("at least one EDA input file is required")
         host_root = self.runs_root.resolve()
@@ -108,6 +114,13 @@ class DockerEDARunner:
             command.extend(
                 ["--mount", f"type=bind,source={source},target={target},readonly"]
             )
+        if action == "simulate":
+            command.extend(["--env",
+                            f"RTLFORGE_SIMULATE_TIMEOUT={self.simulation_timeout_seconds}"])
+            if self.simulation_module:
+                command.extend(["--env", f"RTLFORGE_SIM_DUT_MODULE={self.simulation_module}"])
+        if action == "interface" and top:
+            command.extend(["--env", f"RTLFORGE_ELABORATION_TOP={top}"])
         command.extend(
             [
                 self.image,
@@ -119,6 +132,9 @@ class DockerEDARunner:
             ]
         )
         try:
+            if self.emit:
+                self.emit({"kind": "tool_start", "action": action,
+                           "candidate": resolved_inputs[-1].name})
             completed = subprocess.run(
                 command,
                 check=False,
@@ -143,6 +159,14 @@ class DockerEDARunner:
             raise DockerToolError("Docker wrapper did not return JSON") from error
         if not isinstance(payload, dict) or payload.get("action") != action:
             raise DockerToolError("Docker wrapper returned an unexpected ToolResult")
+        file_map = dict(zip(container_inputs, map(str, resolved_inputs), strict=True))
+        for diagnostic in payload.get("errors", []):
+            if diagnostic.get("file") in file_map:
+                diagnostic["file"] = file_map[diagnostic["file"]]
+        if self.emit:
+            self.emit({"kind": "tool_end", "action": action, "status": payload.get("status"),
+                       "category": payload.get("category"),
+                       "duration_ms": payload.get("duration_ms", 0)})
         return payload
 
     def _docker_binary(self) -> str:
@@ -186,6 +210,11 @@ class StaticCandidateEvaluator:
             return EvaluationOutcome(False, None, reason="no generated candidates")
         if context.spec_ir is None:
             return EvaluationOutcome(False, None, reason="SpecIR is required for interface gating")
+        try:
+            config = load_score_config()
+        except (OSError, ValueError) as error:
+            return EvaluationOutcome(False, None, category="SYSTEM_ERROR",
+                                     reason=f"invalid static score configuration: {error}")
 
         task_root = self.runs_root / context.task_id
         evidence_root = task_root / "tool_runs"
@@ -208,6 +237,9 @@ class StaticCandidateEvaluator:
                 evidence_root,
                 context.spec_ir,
                 dependency_files(context), module_contracts(context),
+                code_hash=candidate.code_hash,
+                reviews=context.metadata.get("static_reviews", []),
+                config=config,
             )
             reports[candidate.candidate_id] = report
             candidate.metadata["static_evaluation"] = report
@@ -226,7 +258,7 @@ class StaticCandidateEvaluator:
         accepted = [
             candidate
             for candidate in candidates
-            if reports[candidate.candidate_id]["eligible_for_verification"]
+            if reports[candidate.candidate_id]["accepted"]
         ]
         if not accepted:
             reasons = "; ".join(
@@ -254,7 +286,7 @@ class StaticCandidateEvaluator:
         ranked = sorted(
             accepted,
             key=lambda item: (
-                not reports[item.candidate_id]["threshold_passed"],
+                reports[item.candidate_id]["scorecard"].get("risk_count", 0),
                 -scores[item.candidate_id],
                 item.candidate_id,
             ),
@@ -270,13 +302,7 @@ class StaticCandidateEvaluator:
 
     @staticmethod
     def _gate_rank(stage: str) -> int:
-        return {
-            "PATH_VALIDATED": 0,
-            "INTERFACE_PASSED": 1,
-            "LINT_PASSED": 2,
-            "COMPILE_PASSED": 3,
-            "STATIC_SCORED": 4,
-        }.get(stage, -1)
+        return static_gate_rank(stage)
 
     @staticmethod
     def _failure_category(report: dict[str, Any]) -> str:
@@ -292,6 +318,7 @@ class StaticCandidateEvaluator:
     def _evaluate_candidate(
         self, artifact_path: str, candidate_id: str, evidence_root: Path, spec_ir: Any,
         dependencies: list[Path] | None = None, contracts: list[dict] | None = None,
+        *, code_hash: str = "", reviews: list[dict] = (), config: dict | None = None,
     ) -> dict[str, Any]:
         path = Path(artifact_path)
         results: dict[str, dict[str, Any]] = {}
@@ -306,6 +333,23 @@ class StaticCandidateEvaluator:
                 "category": "INTERFACE_MISMATCH",
                 "errors": [str(error)],
             }
+        if interface_result["status"] == "UNRESOLVED":
+            try:
+                elaboration = (self.runner.run_files(
+                    "interface", [path, *(dependencies or [])], top=spec_ir.module_name,
+                ) if isinstance(self.runner, DockerEDARunner) else {})
+            except (DockerToolError, OSError) as error:
+                elaboration = {"category": "SYSTEM_ERROR", "errors": [str(error)]}
+            ports = elaboration.get("metrics", {}).get("ports")
+            interface_result = (check_rtl_interface(path, spec_ir, elaborated_ports=ports)
+                                if elaboration.get("status") == "PASS" and ports else {
+                                    **interface_result, "status": "FAIL",
+                                    "category": elaboration.get("category") or "TOOL_INCOMPATIBILITY",
+                                    "errors": elaboration.get("errors") or [
+                                        "Interface elaboration unavailable for symbolic widths",
+                                    ],
+                                })
+            interface_result["elaboration_tool"] = "iverilog"
         results["interface"] = interface_result
         (evidence_root / f"{candidate_id}_interface.json").write_text(
             json.dumps(interface_result, ensure_ascii=False, indent=2) + "\n",
@@ -322,7 +366,7 @@ class StaticCandidateEvaluator:
                 reason="interface gate failed",
             )
 
-        if spec_ir.coding_style_constraint == "strict_sv":
+        if spec_ir.coding_style_constraint == "strict_sv" and not spec_ir.simulation_only:
             source = re.sub(
                 r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"),
                 flags=re.DOTALL,
@@ -340,8 +384,20 @@ class StaticCandidateEvaluator:
 
         try:
             for action in ("lint", "compile", "eval_quality"):
-                result = (self.runner.run_files(action, [path, *dependencies])
-                          if dependencies else self.runner.run(action, path))
+                if action == "eval_quality" and results["lint"].get("metrics", {}).get(
+                    "static_analysis"
+                ) == "lint-and-quality-v1" and results["lint"]["metrics"].get("input_hashes") == [
+                    sha256(source.read_bytes()).hexdigest()
+                    for source in [path, *(dependencies or [])]
+                ]:
+                    result = deepcopy(results["lint"])
+                    result.update(action="eval_quality", stage="QUALITY", duration_ms=0,
+                                  reused_from="lint")
+                    if result.get("category") == "LINT_ERROR":
+                        result["category"] = "QUALITY_ERROR"
+                else:
+                    result = (self.runner.run_files(action, [path, *dependencies])
+                              if dependencies else self.runner.run(action, path))
                 results[action] = result
                 (evidence_root / f"{candidate_id}_{action}.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2) + "\n",
@@ -368,20 +424,59 @@ class StaticCandidateEvaluator:
             for action in ("interface", "lint", "compile", "eval_quality")
             if results.get(action, {}).get("status") != "PASS" and action not in incompatible
         ]
-        metrics = results["eval_quality"].get("metrics", {})
+        diagnostics = [item for action in ("lint", "eval_quality")
+                       for item in results[action].get("errors", [])
+                       if action not in incompatible or item.get("tool") == "yosys"]
+        signals, outputs = {}, {}
+        for filename, contract in [(str(path), spec_ir.to_dict()), *[
+            (str(dependency), contract["spec_ir"])
+            for dependency, contract in zip(dependencies or [], contracts or [], strict=True)
+        ]]:
+            controls = [contract.get("clock"), contract.get("reset")]
+            for domain in contract.get("clock_domains", []):
+                controls.extend((domain["clock"], domain.get("reset")))
+            for handshake in contract.get("handshakes", []):
+                controls.extend([handshake.get("request"), handshake.get("acknowledge")])
+            signals[filename] = [name for name in controls if name]
+            outputs[filename] = [port["name"] for port in contract.get("ports", [])
+                                 if port["direction"] == "output"]
+        actual_hash = sha256(path.read_bytes()).hexdigest()
+        reviewed_ids = {review["diagnostic_id"] for review in reviews
+                        if code_hash == actual_hash and review.get("code_hash") == code_hash
+                        and review.get("reason", "").strip() and review.get("reviewer")
+                        and review.get("diagnostic_id")}
+        metrics = assess_diagnostics(
+            diagnostics, config if config is not None else load_score_config(), top_file=str(path),
+            dependency_files=list(map(str, dependencies or [])),
+            critical_signals=signals, output_signals=outputs, reviewed_ids=reviewed_ids,
+        )
+        metrics["incomplete_checks"] = sorted(set(incompatible + results["eval_quality"].get(
+            "metrics", {}
+        ).get("incomplete_checks", [])))
+        metrics["reviews"] = [review for review in reviews
+                              if review.get("diagnostic_id") in reviewed_ids]
+        # Keep the tool's original metrics as evidence; the host applies the current policy.
+        results["eval_quality"]["tool_metrics"] = results["eval_quality"].get("metrics", {})
+        results["eval_quality"]["metrics"] = metrics
         quality_score = float(metrics.get("score", 0))
         threshold = float(metrics.get("threshold", 75))
-        hard_gates_passed = not failed
-        accepted = hard_gates_passed and quality_score >= threshold
+        hard_gates_passed = not failed and not metrics["blocking_count"]
+        accepted = hard_gates_passed and (
+            metrics["threshold_mode"] == "advisory" or quality_score >= threshold
+        )
         if failed:
             reason = f"failed static gates: {', '.join(failed)}"
+        elif metrics["blocking_count"]:
+            reason = "blocking static risks require repair or explicit review: " + ", ".join(
+                sorted({item["rule"] for item in metrics["blocking_diagnostics"]})
+            )
         elif incompatible:
             reason = (
                 "Verilator tool incompatibility bypassed; Icarus compile passed and "
                 "functional verification remains mandatory"
             )
         elif quality_score < threshold:
-            reason = f"static quality score {quality_score:g} is below threshold {threshold:g}"
+            reason = f"static score {quality_score:g} below advisory reference {threshold:g}"
         else:
             reason = ""
         return self._report(
@@ -428,10 +523,17 @@ class StaticCandidateEvaluator:
             "deductions": list(metrics.get("deductions", [])),
             "gate_stage": gate_stage,
             "config_version": str(metrics.get("config_version", "unknown")),
+            **{key: metrics.get(key) for key in (
+                "threshold_mode", "diagnostics", "blocking_diagnostics", "blocking_count",
+                "risk_count", "advisory_count", "category_penalties",
+                "incomplete_checks",
+                "reviews",
+            )},
         }
         return {
             "accepted": accepted,
-            "eligible_for_verification": hard_gates_passed,
+            "eligible_for_verification": accepted,
+            "hard_gates_passed": hard_gates_passed,
             "threshold_passed": quality_score >= threshold,
             "reason": reason,
             "quality_score": quality_score,

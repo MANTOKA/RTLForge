@@ -16,7 +16,12 @@ from rtlforge.domain.enums import EventType, PortDirection, TaskStage
 from rtlforge.domain.models import RTLTaskContext, SpecIR
 from rtlforge.orchestration.graph_storage import GraphRuntimeStore
 from rtlforge.orchestration.operations import OperationResult, Outcome, WorkflowOperations
-from rtlforge.orchestration.policy import DebugAction, WorkflowPolicy, validate_debug_action
+from rtlforge.orchestration.policy import (
+    DebugAction,
+    WorkflowPolicy,
+    allowed_debug_actions,
+    validate_debug_action,
+)
 from rtlforge.providers import ModelProviderError
 from rtlforge.providers.usage import RecordingProvider, model_call_task
 from rtlforge.services.candidate_evaluation import MultiFileEDARunner
@@ -129,6 +134,7 @@ class LangGraphOrchestrator:
         skip_generated_testbench: bool = False,
         checkpoint_database: Path | None = None,
         max_debug_actions: int = 12,
+        node_observer=None,
         **components: Any,
     ) -> None:
         if max_debug_actions < 1:
@@ -147,6 +153,7 @@ class LangGraphOrchestrator:
             raise ValueError("Skipping generated TB requires an independent golden testbench")
         self.skip_generated_testbench = skip_generated_testbench
         self.max_debug_actions = max_debug_actions
+        self.node_observer = node_observer
         audit = self.store.database_path.resolve()
         path = (
             Path(checkpoint_database)
@@ -326,6 +333,8 @@ class LangGraphOrchestrator:
             context = RTLTaskContext.from_dict(state["context"])
             ops = self.operations
             ops.set_stage(context, _NODE_STAGE[name])
+            if self.node_observer is not None:
+                self.node_observer(name, context)
             if self.runtime.is_cancelled(context.task_id):
                 context.cancel_requested = True
                 result = ops._cancel(context)
@@ -337,11 +346,16 @@ class LangGraphOrchestrator:
                     with model_call_task(context):
                         result = self._execute(name, context, state)
                 except ModelProviderError as error:
-                    result = ops._fail(context, "SYSTEM_ERROR", str(error))
+                    from rtlforge.providers.base import StructuredOutputError
+
+                    category = ("PROVIDER_FORMAT_ERROR" if isinstance(error, StructuredOutputError)
+                                else "SYSTEM_ERROR")
+                    result = ops._fail(context, category, str(error))
                 except PermissionError as error:
                     result = ops._fail(context, "POLICY_VIOLATION", str(error))
                 except Exception as error:
                     result = ops._fail(context, "ORCHESTRATION_ERROR", str(error))
+            result = ops.enforce_autonomous_benchmark(context, result)
             target = _RESULT_STAGE.get(
                 result.outcome.value if isinstance(result.outcome, Outcome) else result.outcome
             )
@@ -447,11 +461,24 @@ class LangGraphOrchestrator:
             return self._debug_decision(context)
         if name == "debug_tool":
             action = validate_debug_action(
-                context, context.metadata["pending_debug_action"], self.max_debug_actions + 1
+                context, context.metadata["pending_debug_action"], self.max_debug_actions + 1,
+                allowed_actions=allowed_debug_actions(
+                    context, synthesis_available=ops.synthesis_runner is not None,
+                    memory_available=(ops.memory_store is not None and ops.memory_mode != "off"),
+                ),
             )
             if action is DebugAction.RUN_SYNTHESIS:
                 return ops.perform("synthesize", context)
-            observation = self.debug_tools.call(action, context)
+            if action is DebugAction.READ_RTL:
+                prior = next((row["result"] for row in reversed(
+                    context.metadata.get("debug_observations", [])
+                ) if row["candidate_id"] == context.selected_candidate_id
+                    and row["tool"] == action.value), {})
+                observation = self.debug_tools.call(
+                    action, context, offset=prior.get("next_offset") or 0,
+                )
+            else:
+                observation = self.debug_tools.call(action, context)
             context.metadata.setdefault("debug_observations", []).append(
                 {
                     "candidate_id": context.selected_candidate_id,
@@ -516,40 +543,70 @@ class LangGraphOrchestrator:
             if row["candidate_id"] == candidate.candidate_id
         ]
         chooser = getattr(self.operations.debugger, "decide_next_action", None)
-        decision = (
-            chooser(
-                {
+        allowed = allowed_debug_actions(
+            context, synthesis_available=self.operations.synthesis_runner is not None,
+            memory_available=(self.operations.memory_store is not None
+                              and self.operations.memory_mode != "off"),
+        )
+        seen = {row["tool"]: row["result"] for row in
+                context.metadata.get("debug_observations", [])
+                if row["candidate_id"] == candidate.candidate_id}
+        for action in (DebugAction.READ_RTL, DebugAction.READ_DIAGNOSTICS):
+            if (action.value in allowed and action.value in seen
+                    and (action is not DebugAction.READ_RTL
+                         or seen[action.value].get("next_offset") is None)):
+                allowed.remove(action.value)
+        rejections = []
+        feedback = self.operations._selected_debugger_feedback(context)
+        for attempt in range(3):  # Initial selection plus at most two corrected selections.
+            observation = {
                     "contract": context.spec_ir.to_dict() if context.spec_ir else None,
                     "candidate_id": candidate.candidate_id,
                     "failure_category": context.failure_category,
+                    "simulation_progress": feedback.get("simulation_progress"),
+                    "first_frame_mismatch": feedback.get("first_frame_mismatch"),
                     "remaining_repairs": context.budget.max_repairs
                     - context.budget.repair_attempts,
                     "remaining_actions": self.max_debug_actions - count,
                     "observations": observations,
                     "user_answer": context.metadata.get("debugger_user_answer"),
-                    "allowed_actions": [action.value for action in DebugAction if
-                                        action is not DebugAction.READ_SYNTHESIS_REPORT
-                                        or candidate.metadata.get("synthesis_result")
-                                        if action is not DebugAction.RUN_SYNTHESIS or (
-                                            self.operations.synthesis_runner is not None
-                                            and context.synthesis_constraints is not None
-                                            and context.metadata.get(
-                                                "functional_verified_candidate")
-                                            == candidate.candidate_id
-                                        )],
+                    "allowed_actions": allowed,
+                    "decision_rejections": list(rejections),
                     "synthesis_constraints": (
                         context.synthesis_constraints.to_dict()
                         if context.synthesis_constraints else None
                     ),
-                }
+            }
+            decision = (chooser(observation) if chooser is not None else
+                        {"action": "repair", "reason": "Legacy Debugger adapter"})
+            try:
+                action = validate_debug_action(
+                    context, decision, self.max_debug_actions, allowed_actions=allowed,
+                )
+                break
+            except (ValueError, LookupError) as error:
+                rejected = decision.get("action") if isinstance(decision, dict) else None
+                known = {a.value for a in DebugAction}
+                recognized = isinstance(rejected, str) and rejected in known
+                rejection = {"candidate_id": candidate.candidate_id, "attempt": attempt + 1,
+                             "action": rejected if recognized else "UNRECOGNIZED",
+                             "reason": (str(error) if recognized else
+                                        "Action is not in the current allowlist"),
+                             "allowed_actions": allowed}
+                rejections.append(rejection)
+                context.metadata.setdefault("debug_action_rejections", []).append(rejection)
+                self.operations._record(context, EventType.DEBUG_ACTION_REJECTED, rejection)
+        else:
+            if "repair" not in allowed:
+                return self.operations._fail(context, "POLICY_VIOLATION",
+                                             "Action reselection exhausted; repair unavailable")
+            decision = {"action": "repair", "reason": (
+                "Invalid action reselection exhausted; use the remaining RTL repair budget "
+                "under the existing verification gates"
+            )}
+            action = validate_debug_action(
+                context, decision, self.max_debug_actions, allowed_actions=allowed,
             )
-            if chooser is not None
-            else {"action": "repair", "reason": "Legacy Debugger adapter"}
-        )
-        try:
-            action = validate_debug_action(context, decision, self.max_debug_actions)
-        except (ValueError, LookupError) as error:
-            return self.operations._fail(context, "POLICY_VIOLATION", str(error))
         context.metadata["debug_action_count"] = count + 1
         context.metadata["pending_debug_action"] = decision
         self.operations._record(

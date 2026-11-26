@@ -1,0 +1,20 @@
+{
+  "config_version": "score-v2",
+  "initial_score": 100,
+  "threshold": 75,
+  "threshold_mode": "advisory",
+  "default_warning_penalty": 2,
+  "default_error_penalty": 25,
+  "blocking_rules": ["LATCH", "MULTIDRIVEN"],
+  "category_caps": {"style": 10, "semantic": 40},
+  "rule_categories": {
+    "UNUSED": "style", "DECLFILENAME": "style", "EOFNEWLINE": "style",
+    "VARHIDDEN": "style", "BLKSEQ": "style",
+    "LATCH": "structural", "MULTIDRIVEN": "structural"
+  },
+  "penalties": {
+    "LATCH": 30, "MULTIDRIVEN": 25, "UNDRIVEN": 15,
+    "SYNCASYNCNET": 20, "CASEINCOMPLETE": 15, "CASEOVERLAP": 10,
+    "COMBDLY": 10, "BLKSEQ": 2, "UNUSED": 2, "WIDTH": 10, "UNOPTFLAT": 20
+  }
+}

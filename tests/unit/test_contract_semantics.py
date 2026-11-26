@@ -27,7 +27,7 @@ def test_semantic_contract_round_trip_and_old_contract_compatibility():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("clock_edge", "both"), ("reset_polarity", "lowish"), ("reset_kind", "automatic"),
+    ("clock_edge", "any"), ("reset_polarity", "lowish"), ("reset_kind", "automatic"),
     ("signal_timing", [{"signal": "unknown", "reference": "clock_edge",
                         "min_cycles": 0, "max_cycles": 0}]),
     ("signal_timing", [{"signal": "q", "reference": "clock_edge",
@@ -55,6 +55,51 @@ def test_unknown_reset_is_not_inferred_from_signal_name_or_assumptions():
     fields = {row["field"] for row in spec.missing_semantics()}
     assert fields == {"reset_polarity", "reset_kind"}
     assert any("同步复位还是异步复位" in row["question"] for row in spec.missing_semantics())
+
+
+def test_two_clock_domains_validate_port_timing_and_do_not_request_timing_for_controls():
+    payload = counter_plan_payload()
+    for key in ("clock", "reset", "clock_edge", "reset_polarity", "reset_kind"):
+        payload[key] = None
+    payload["ports"].extend([
+        {"name": "in_clk", "direction": "input", "width": 1},
+        {"name": "in_rst", "direction": "input", "width": 1},
+        {"name": "data", "direction": "input", "width": 4},
+    ])
+    payload["clock_domains"] = [
+        {"clock": "in_clk", "edge": "posedge", "reset": "in_rst",
+         "reset_polarity": "active_low", "reset_kind": "asynchronous"},
+        {"clock": "clk", "edge": "posedge", "reset": "rst",
+         "reset_polarity": "active_high", "reset_kind": "synchronous"},
+    ]
+    payload["signal_timing"] = [
+        {"signal": name, "reference": "clock_edge", "clock": clock,
+         "min_cycles": 0, "max_cycles": 0} for name, clock in (("data", "in_clk"), ("q", "clk"))
+    ]
+    spec = parse(payload)
+    assert spec.missing_semantics() == [] and SpecIR.from_dict(spec.to_dict()) == spec
+    payload["signal_timing"][0]["clock"] = "unknown_clk"
+    with pytest.raises(AgentOutputError, match="declared domain clock"):
+        parse(payload)
+
+
+def test_simulation_time_output_needs_no_artificial_input_event_or_cycle_bounds():
+    payload = counter_plan_payload()
+    for key in ("clock", "reset", "clock_edge", "reset_polarity", "reset_kind"):
+        payload[key] = None
+    payload["ports"] = [{"name": "q", "direction": "output", "width": 1}]
+    payload["simulation_only"] = True
+    payload["signal_timing"] = [{"signal": "q", "reference": "simulation_time",
+                                 "min_cycles": None, "max_cycles": None, "clock": None}]
+    spec = parse(payload)
+    assert spec.missing_semantics() == [] and SpecIR.from_dict(spec.to_dict()) == spec
+    payload["signal_timing"][0]["min_cycles"] = 0
+    with pytest.raises(AgentOutputError, match="no input clock or cycle bounds"):
+        parse(payload)
+    payload["signal_timing"][0]["min_cycles"] = None
+    payload["simulation_only"] = False
+    with pytest.raises(AgentOutputError, match="simulation-only output"):
+        parse(payload)
 
 
 def test_handshake_and_parameter_unknowns_produce_targeted_questions():
@@ -176,11 +221,11 @@ def test_repeated_invalid_planner_contract_has_a_finite_retry_limit():
 def test_planner_correction_does_not_invent_unknown_reset_semantics():
     payload = start_done_plan()
     payload["reset_kind"] = None
-    provider = ScriptedProvider(payload)
+    provider = ScriptedProvider(payload, payload)
     plan = RealPlanner(provider).plan(RTLTaskContext("unknown_reset", "counter"))
     assert plan.spec_ir.reset_kind is None
     assert "reset_kind" in {row["field"] for row in plan.spec_ir.missing_semantics()}
-    assert len(provider.requests) == 1
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.parametrize("corrected", [True, False])

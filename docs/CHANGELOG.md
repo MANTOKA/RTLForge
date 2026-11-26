@@ -2,6 +2,28 @@
 
 ## Unreleased — Ross knowledge integration
 
+- Pin and build Verilator 5.054 and the Yosys v0.70 release archive with built-in Slang;
+  retain Icarus 11.0 and rebuild the VPI probe. Preserve the previous local EDA image.
+- Reuse lint evidence for quality evaluation only when all source hashes match;
+  handle Slang file lists and Yosys JSON statistics while retaining legacy image support.
+
+- Replace hard-coded static score admission with v2 risk gates, capped advisory deductions,
+  contract/dependency provenance, source-bound reviews and evidence-based repair progress.
+- Fall back to Yosys latch cells when the installed Verilator lacks the LATCH warning;
+  expose unavailable checks and record the active policy in new batch reports.
+
+- Render console synthesis results as deduplicated line-by-line summaries; preserve raw evidence files.
+
+- Persist explicit menu output-limit overrides across env resolution; restore role limits with `env`.
+
+- Show live bounded Ross research and Memory retrieval summaries before generation.
+- Display candidate lineage/budgets and EDA/Vivado start/end activity.
+- Restrict Debugger JSON Schema to current actions; reject and retry invalid selections before safe repair fallback.
+- Add control-only VPI simulation progress evidence and an explicit inner simulation wall-clock budget.
+
+- Simplify console events/configuration, deduplicate artifacts by content and explain score rejection.
+- Add configurable task output directories and per-session time/token summaries with unknown-usage flags.
+
 - Read runtime/Memory/EDA/Vivado/Ross settings from the selected env profile before confirmation.
 - Add independent role model settings with global inheritance; isolate temporary output limits.
 - Expand the annotated env template and save sanitized effective role settings in run evidence.

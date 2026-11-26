@@ -85,6 +85,17 @@ def test_frozen_snapshot_hash_and_copy(tmp_path):
         dependency_files(context)
 
 
+def test_verified_module_reuse_uses_admission_not_numeric_threshold(tmp_path):
+    source, _ = module_fixture(tmp_path)
+    state = json.loads(source.read_text())
+    state["candidates"][0]["metadata"]["static_evaluation"].update(
+        accepted=True, quality_score=60,
+        scorecard={"config_version": "score-v2", "threshold_mode": "advisory"},
+    )
+    source.write_text(json.dumps(state))
+    assert load_module(source)["candidate_id"] == "cand_01"
+
+
 @pytest.mark.parametrize("source", [
     "module top; endmodule",
     "module top; existing_counter dut(); endmodule module existing_counter; endmodule",
@@ -193,10 +204,10 @@ def test_menu5_uses_arbitrary_module_selection(tmp_path, monkeypatch):
     _, module = module_fixture(tmp_path / "source", "arbitrary_component")
     tb = tmp_path / "tb.sv"
     tb.write_text("test")
-    monkeypatch.setattr(console, "read_requirement", lambda: "My unrelated top")
+    monkeypatch.setattr(console, "read_requirement", lambda **kw: ("My unrelated top", None))
     answers = iter([str(tb), "", "n"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
-    monkeypatch.setattr(console, "select_module", lambda: module)
+    monkeypatch.setattr(console, "select_module", lambda settings: module)
     monkeypatch.setattr(console, "confirm", lambda *a: True)
     monkeypatch.setattr(console, "SETTINGS_PATH", tmp_path / "settings.json")
     calls = []

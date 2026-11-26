@@ -14,7 +14,11 @@
 运行设置优先级：**选中env非空值 > 进程环境非空值 > 窗口保存值 > 代码默认值**。
 角色模型设置在此基础上：**该角色非空覆盖 > 全局模型设置 > Provider默认值**。
 角色项留空默认相同；数值0不等于留空。布尔值只接受true/false或1/0。
-菜单保存值作为后备；修改菜单不能盖过env的非空项，需直接编辑env中的对应值。
+其他设置的菜单保存值作为后备，需直接编辑env中的对应非空值。
+2026-10-30修正单次输出上限的例外：菜单2明确输入数字时，作为所有角色的显式覆盖，
+优先于全局及角色env上限；输入`env`取消覆盖并恢复各角色env配置。
+覆盖值单独保存为`output_limit_override`，不把确认界面解析出的env值误认为用户覆盖。
+确认界面标明来源，实际请求与run_config.json的roles均使用同一解析结果；env文件不改写。
 文件修改在下一次确认/运行时重新读取，已开始的任务不会动态更换模型或预算。
 
 窗口每次运行前显示实际执行配置及四个角色的模型/参数；模型密钥不显示。
@@ -50,6 +54,7 @@ seed目前只向已识别的DashScope Qwen Chat请求发送，其他请求仅记
 | 分组 | 可配置内容 | 现有边界 |
 |---|---|---|
 | 任务 | CANDIDATES、MAX_REPAIRS | 候选1..3、修复0..3；续跑固定一个种子，可追加修复预算 |
+| 输出 | OUTPUT_DIR | 默认runs/console；窗口展示并可修改；env非空优先，每次建立独立时间/task目录 |
 | Memory | MEMORY_MODE、MEMORY_PATH | off/read_only/read_write；目录使用五类库，.sqlite路径兼容旧单库 |
 | EDA | DOCKER_IMAGE、DOCKER_BIN、EDA_TIMEOUT_SECONDS | 宿主超时不改变TB周期约束；Docker权限和资源隔离保留 |
 | Vivado | SYNTHESIS_ENABLED、VIVADO_MCP_SERVER、VIVADO_PATH、VIVADO_TIMEOUT_SECONDS | 官方MCP、本机许可证、OOC，不包含布局布线 |
@@ -84,3 +89,12 @@ Ruff及diff空白检查通过。测试验证了env优先级、四角色实际请
 核对摘要在`work/env_profile_enrichment_20261029.json`，不含密钥。
 可直接编辑`.env.ds`，下次确认时生效；其他profile需要自行参照模板补充。
 源码保存在本地工作分支，尚未发布新的GitHub版本。
+
+2026-10-30新增OUTPUT_DIR及控制台成本/事件显示策略，详见[控制台显示说明](CONSOLE_ZH.md#2026-10-30显示与成本汇总)。
+内部Vivado路径与AMD检索URL仍是有效配置，只隐藏屏幕显示。
+
+仿真进程墙钟预算新增`RTLFORGE_SIMULATION_TIMEOUT_SECONDS=60`；
+它不同于外层Docker请求的`RTLFORGE_EDA_TIMEOUT_SECONDS`（默认120秒）。
+外层需大于内层，并留编译/启动/采样收尾余量；例如显式复验慢速批量TB时可配置180/240秒。
+增加墙钟预算不会修改TB周期界限，续跑仍需单独确认本轮修复预算。
+有关只读进度证据和检索过程显示见[控制台说明](CONSOLE_ZH.md#2026-10-30检索调查与闭环观察)。
